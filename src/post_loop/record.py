@@ -42,6 +42,29 @@ def make_env(track, waypoints):
     return raw_env, env
 
 
+def check_model_fits(model, env, model_path):
+    """Stop early if the model was trained on a different wrapper.
+
+    record.py drives with the root wrapper.py. A model from another setup
+    (e.g. Ananth's v2 preset: normalised actions, other inputs) would load
+    but drive wrongly, so compare the spaces first.
+    """
+    problems = []
+    if model.observation_space.shape != env.observation_space.shape:
+        problems.append(f"it takes {model.observation_space.shape} inputs, "
+                        f"wrapper.py gives {env.observation_space.shape}")
+    m_act, e_act = model.action_space, env.action_space
+    if (m_act.shape != e_act.shape or not np.allclose(m_act.low, e_act.low)
+            or not np.allclose(m_act.high, e_act.high)):
+        problems.append(f"its actions are in [{m_act.low}, {m_act.high}], "
+                        f"wrapper.py expects [{e_act.low}, {e_act.high}]")
+    if problems:
+        env.close()
+        raise SystemExit(f"{model_path} doesn't fit the environment record.py uses "
+                         f"(root wrapper.py): " + "; ".join(problems)
+                         + ". It was probably trained with a different wrapper or preset.")
+
+
 def lap_plan(n_laps, rng, base_pose, pose_noise):
     """Yield (mode, start_pose, deterministic) for each lap."""
     for i in range(n_laps):
@@ -150,7 +173,7 @@ def save_plot(track, tel, summary, path, title):
 
 
 def record_laps(model_path, track_name="cota", n_laps=10, seed=0, max_steps=10000,
-                pose_noise=DEFAULT_POSE_NOISE, out_root=None, plot=False):
+                pose_noise=DEFAULT_POSE_NOISE, out_root=None, plot=False, name=None):
     from stable_baselines3 import PPO
     from stable_baselines3.common.utils import set_random_seed
 
@@ -159,10 +182,11 @@ def record_laps(model_path, track_name="cota", n_laps=10, seed=0, max_steps=1000
     model_path = Path(model_path)
     model = PPO.load(str(model_path), device="cpu")
     raw_env, env = make_env(track, waypoints)
+    check_model_fits(model, env, model_path)
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     out_root = Path(out_root) if out_root else REPO_ROOT / "post_loop_runs"
-    out_dir = out_root / f"{model_path.stem}__{track.name}__{stamp}"
+    out_dir = out_root / (name or f"{model_path.stem}__{track.name}__{stamp}")
     out_dir.mkdir(parents=True, exist_ok=False)
     # Keep the waypoints this run drove, so analysis stays right if the CSV is fixed later.
     shutil.copyfile(REPO_ROOT / track.waypoints_csv, out_dir / RUN_WAYPOINTS)

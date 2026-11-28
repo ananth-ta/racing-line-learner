@@ -494,6 +494,50 @@ def score(recommendation: Optional[Dict[str, Any]],
 # CLI
 # --------------------------------------------------------------------------
 
+def run_trials(analysis: Dict[str, Any], backend_name: str, backend_kwargs: Dict[str, Any],
+               trials: int = 1, max_retries: int = 2, expected: Optional[Dict[int, str]] = None,
+               verify_answers: bool = True) -> Dict[str, Any]:
+    """Ask for ``trials`` recommendations and print each one.
+
+    Returns the llm_results document: backend settings plus, per trial, the
+    recommendation (or None), every attempt, timing and the score against
+    ``expected``. With ``verify_answers``, step 4's errors are sent back for
+    a retry.
+    """
+    expected = expected or {}
+    temperature = backend_kwargs.get("temperature", 0.0)
+    out = []
+    for i in range(trials):
+        backend = make_backend(backend_name, **backend_kwargs)
+        if backend_name == "openai" and temperature > 0:
+            backend.seed = i     # different but reproducible samples per trial
+        r = recommend(analysis, backend, max_retries=max_retries,
+                      check=verifier_check(analysis) if verify_answers else None)
+        r["score"] = score(r["recommendation"], expected)
+        out.append(r)
+        n_att = len(r["attempts"])
+        ok = "valid" if r["recommendation"] else "INVALID"
+        gen = r["attempts"][-1].get("usage", {}).get("completion_tokens")
+        print(f"trial {i + 1}: {r['total_s']:.1f} s, {n_att} attempt(s), {ok}"
+              + (f", {gen} tokens generated" if gen else ""))
+        for wp, s in r["score"].items():
+            print(f"    wp {wp}: expected {s['expected']}, got {s['got'] or 'nothing'} -> "
+                  + ("CORRECT" if s["correct"] else "WRONG"))
+        if r["recommendation"]:
+            print("    changes:", json.dumps(r["recommendation"]["changes"]),
+                  "curriculum:", json.dumps(r["recommendation"]["curriculum"]),
+                  "speed_plan:", json.dumps(r["recommendation"]["speed_plan"]))
+            print("    rationale:", r["recommendation"]["rationale"])
+        else:
+            print("    last errors:", "; ".join(r["attempts"][-1]["errors"][:3]))
+    return {"backend": backend_name,
+            "url": backend_kwargs.get("base_url") if backend_name == "openai" else None,
+            "model": backend_kwargs.get("model"), "temperature": temperature,
+            "verified_retries": verify_answers,
+            "expected": {str(k): v for k, v in expected.items()},
+            "trials": out}
+
+
 def parse_expect(items: List[str]) -> Dict[int, str]:
     out = {}
     for item in items or []:
@@ -530,35 +574,13 @@ def main(argv=None):
         kwargs = dict(base_url=args.url, model=args.model, api_key=args.api_key,
                       temperature=args.temperature)
 
-    trials = []
-    for i in range(args.trials):
-        backend = make_backend(args.backend, **kwargs)
-        if args.backend == "openai" and args.temperature > 0:
-            backend.seed = i     # different but reproducible samples per trial
-        r = recommend(analysis, backend, max_retries=args.max_retries,
-                      check=None if args.no_verify else verifier_check(analysis))
-        r["score"] = score(r["recommendation"], expected)
-        trials.append(r)
-        n_att = len(r["attempts"])
-        ok = "valid" if r["recommendation"] else "INVALID"
-        gen = r["attempts"][-1].get("usage", {}).get("completion_tokens")
-        print(f"trial {i + 1}: {r['total_s']:.1f} s, {n_att} attempt(s), {ok}"
-              + (f", {gen} tokens generated" if gen else ""))
-        for wp, s in r["score"].items():
-            print(f"    wp {wp}: expected {s['expected']}, got {s['got'] or 'nothing'} -> "
-                  + ("CORRECT" if s["correct"] else "WRONG"))
-        if r["recommendation"]:
-            print("    changes:", json.dumps(r["recommendation"]["changes"]),
-                  "curriculum:", json.dumps(r["recommendation"]["curriculum"]),
-                  "speed_plan:", json.dumps(r["recommendation"]["speed_plan"]))
-            print("    rationale:", r["recommendation"]["rationale"])
-
+    results = run_trials(analysis, args.backend, kwargs, trials=args.trials,
+                         max_retries=args.max_retries, expected=expected,
+                         verify_answers=not args.no_verify)
+    trials = results["trials"]
     out = Path(args.out) if args.out else run / "llm_results.json"
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps({"backend": args.backend, "url": args.url if args.backend == "openai" else None,
-                               "model": args.model, "temperature": args.temperature,
-                               "expected": {str(k): v for k, v in expected.items()},
-                               "trials": trials}, indent=2))
+    out.write_text(json.dumps(results, indent=2))
     if expected:
         n_ok = sum(all(s["correct"] for s in t["score"].values()) for t in trials)
         print(f"\nall expected answers correct in {n_ok}/{len(trials)} trial(s)")
