@@ -221,7 +221,7 @@ class LocalFixTest(unittest.TestCase):
         self.assertFalse(r.ok)
         text = "\n".join(r.errors)
         self.assertIn("speed_plan.100: not near", text)
-        self.assertIn("spawn_waypoints: 10 is not near", text)
+        self.assertIn("spawn_waypoints: 10 is not a few waypoints before", text)
 
     def test_spawn_near_a_missed_waypoint_only_is_rejected(self):
         # A misplaced waypoint is a track-data problem; practice won't fix it.
@@ -236,6 +236,22 @@ class LocalFixTest(unittest.TestCase):
         rec = edited(lambda r: r["diagnoses"][0].update(waypoints=[2, 2]))
         rec["curriculum"] = {"spawn_waypoints": [147], "spawn_mix": 0.2}
         self.assertTrue(verify(rec, analysis).ok, verify(rec, analysis).errors)
+
+    def test_no_op_change_is_rejected(self):
+        r = verify(floor_rec(changes={"speed_floor": 6.5}), FLOOR_ANALYSIS)
+        self.assertFalse(r.ok)
+        self.assertIn("is the current value, so it changes nothing", "\n".join(r.errors))
+
+    def test_raising_the_floor_at_a_floor_limited_crash_is_rejected(self):
+        r = verify(floor_rec(changes={"speed_floor": 7.0}), FLOOR_ANALYSIS)
+        self.assertFalse(r.ok)
+        self.assertIn("raising it to 7.0 makes a floor-limited crash worse", "\n".join(r.errors))
+
+    def test_spawn_at_or_after_the_crash_is_rejected(self):
+        for wp in (44, 45, 43):
+            r = verify(floor_rec(curriculum={"spawn_waypoints": [wp], "spawn_mix": 0.2}),
+                       FLOOR_ANALYSIS)
+            self.assertFalse(r.ok, wp)
 
     def test_car_wide_change_is_a_warning(self):
         r = verify(edited(lambda r: r.update(changes={"steering_penalty_w": 2.5})), ANALYSIS)

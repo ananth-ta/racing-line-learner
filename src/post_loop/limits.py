@@ -27,12 +27,12 @@ SPAWN_MIX_MAX = SPAWN_MIX_MAX
 
 # ---- Post-loop's local-fix rules ------------------------------------------
 
-#: A spawn waypoint or speed_plan entry counts as "local" to a failure at
-#: waypoint w if it lies in [w - LOCAL_BEFORE_WP, w + LOCAL_AFTER_WP].
-LOCAL_BEFORE_WP = 10
-LOCAL_AFTER_WP = 2
-#: Suggested spawn distance before the crash, for the prompt.
-SPAWN_BEFORE_WP = (3, 6)
+#: Where a local fix may go, in waypoints relative to the failure at w
+#: (negative = before it). Indices wrap past the finish line.
+#: Practice starts must be BEFORE the crash, so the car drives into it.
+SPAWN_WINDOW = (-8, -2)
+#: speed_plan entries may run from a few waypoints before the crash to just after it.
+SPEED_PLAN_WINDOW = (-8, 2)
 
 #: A crash is "at the speed floor" if its speed is within this of the floor.
 FLOOR_NEAR_MPS = 0.25
@@ -45,3 +45,19 @@ FLOOR_LOOKBACK_S = 1.0
 def can_lower_speed_floor() -> bool:
     """True if Ananth's range allows a speed_floor below the one in force."""
     return SPEED_FLOOR_MIN < SPEED_FLOOR
+
+
+def offset(wp: int, centre: int, n_waypoints: int) -> int:
+    """Signed waypoint distance from ``centre`` to ``wp`` (negative = before), wrapping."""
+    d = (wp - centre) % n_waypoints
+    return d - n_waypoints if d > n_waypoints // 2 else d
+
+
+def in_window(wp: int, centre: int, n_waypoints: int, window) -> bool:
+    return window[0] <= offset(wp, centre, n_waypoints) <= window[1]
+
+
+def window_text(centre: int, n_waypoints: int, window) -> str:
+    """e.g. "36-42" (or "146-149, 0-2" when it wraps)."""
+    lo, hi = ((centre + window[0]) % n_waypoints, (centre + window[1]) % n_waypoints)
+    return f"{lo}-{hi}" if lo <= hi else f"{lo}-{n_waypoints - 1}, 0-{hi}"

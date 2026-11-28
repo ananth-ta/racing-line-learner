@@ -61,11 +61,12 @@ class TestPromptAndSchema(unittest.TestCase):
         diag = sch["properties"]["diagnoses"]["items"]["properties"]
         self.assertEqual(diag["cause"]["enum"], list(CAUSES))
         self.assertEqual(diag["waypoints"]["items"]["maximum"], 149)
-        self.assertEqual(sch["properties"]["changes"]["properties"]["speed_floor"]["minimum"], 6.5)
+        self.assertEqual(sch["properties"]["changes"]["properties"], {})
+        self.assertEqual(sch["properties"]["changes"]["maxProperties"], 0)
 
     def test_prompt_contains_data(self):
         msgs = build_messages(ANALYSIS)
-        self.assertIn("speed_floor: current 6.5, allowed 6.5 to 8.0", msgs[0]["content"])
+        self.assertIn("changes: must be empty {}", msgs[0]["content"])
         self.assertIn('"heading_change_deg": 192.0', msgs[1]["content"])
 
     def test_prompt_lists_every_failure(self):
@@ -102,14 +103,56 @@ class TestLocalFixPrompt(unittest.TestCase):
         a["crashes"][0].update(speed_floor=6.5, speed_cmd_raw_mean_last_1s=0.73, floor_limited=True)
         rec = recommend(a, DummyBackend())["recommendation"]
         self.assertTrue(score(rec, {44: "speed_floor_limit", 146: "misplaced_waypoint"})[44]["correct"])
-        self.assertEqual(rec["curriculum"], {"spawn_waypoints": [41], "spawn_mix": 0.2})
+        self.assertEqual(rec["curriculum"], {"spawn_waypoints": [40], "spawn_mix": 0.2})
         self.assertEqual(rec["changes"], {})
 
     def test_widened_range_lets_the_llm_lower_the_floor(self):
         with mock.patch.object(limits, "SPEED_FLOOR_MIN", 5.0):
             system = build_messages(ANALYSIS)[0]["content"]
-        self.assertIn("changes.speed_floor between 5.0 and 6.5", system)
+        self.assertIn("changes.speed_floor at least 5.0 and below 6.5", system)
         self.assertNotIn("can't go below", system)
+
+
+    def floor_analysis(self):
+        a = copy.deepcopy(ANALYSIS)
+        a["crashes"][0].update(speed_floor=6.5, speed_cmd_raw_mean_last_1s=0.73, floor_limited=True)
+        return a
+
+    def test_checklist_gives_allowed_waypoints(self):
+        user = build_messages(self.floor_analysis())[1]["content"]
+        self.assertIn("no speed_plan; practice starts may use waypoints 36-42; "
+                      "do not change speed_floor", user)
+        user = build_messages(ANALYSIS)[1]["content"]
+        self.assertIn("speed_plan may use waypoints 36-46; practice starts may use waypoints 36-42",
+                      user)
+
+    def test_changes_allow_only_lowering_the_floor_and_only_if_in_range(self):
+        def changes(analysis):
+            return build_json_schema(analysis)["properties"]["changes"]["properties"]
+        self.assertEqual(changes(self.floor_analysis()), {})     # 6.5 is already the minimum
+        self.assertEqual(changes(ANALYSIS), {})
+        with mock.patch.object(limits, "SPEED_FLOOR_MIN", 5.0):
+            self.assertEqual(list(changes(self.floor_analysis())), ["speed_floor"])
+            self.assertEqual(changes(ANALYSIS), {})             # no floor-limited crash
+            self.assertIn("only speed_floor", build_messages(self.floor_analysis())[0]["content"])
+
+    def test_check_errors_are_sent_back_for_a_retry(self):
+        calls = []
+
+        def check(rec):
+            calls.append(rec)
+            return ["curriculum.spawn_waypoints: 44 is not a few waypoints before"] if len(calls) == 1 else []
+
+        class Echo(DummyBackend):
+            def complete(self, messages, json_schema):
+                self.last = messages
+                return super().complete(messages[:2], json_schema)
+
+        backend = Echo()
+        r = recommend(ANALYSIS, backend, check=check)
+        self.assertIsNotNone(r["recommendation"])
+        self.assertEqual(len(r["attempts"]), 2)
+        self.assertIn("44 is not a few waypoints before", backend.last[-1]["content"])
 
 
 class TestScore(unittest.TestCase):

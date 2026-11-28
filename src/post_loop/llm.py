@@ -36,7 +36,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from src.post_loop import limits
 from src.racing_line_learner.schema import (
@@ -76,26 +76,31 @@ def crash_fix_rules(n_waypoints: int) -> str:
     schema.WHITELIST changes what the LLM is told it may do.
     """
     floor, floor_min = limits.SPEED_FLOOR, limits.SPEED_FLOOR_MIN
-    near, far = limits.SPAWN_BEFORE_WP
+    sp_lo, sp_hi = limits.SPEED_PLAN_WINDOW
+    sw_lo, sw_hi = limits.SPAWN_WINDOW
     if limits.can_lower_speed_floor():
-        floor_fix = (f"propose that fix: changes.speed_floor between {floor_min} and {floor} "
-                     f"(this is the only car-wide change allowed for a crash).")
+        floor_fix = (f"propose that fix: changes.speed_floor at least {floor_min} and below "
+                     f"{floor} (never raise it; this is the only car-wide change allowed for "
+                     f"a crash).")
     else:
         floor_fix = (f"but speed_floor can't go below {floor_min} in the allowed range, so do NOT "
-                     f"propose it. Instead say so: give the crash the cause speed_floor_limit, and "
-                     f"write in the rationale that the real fix needs speed_floor below "
-                     f"{floor_min}, which is outside the allowed range.")
+                     f"put speed_floor in changes at all (raising it makes the crash worse). "
+                     f"Instead say so: give the crash the cause speed_floor_limit, and write in "
+                     f"the rationale: \"the real fix needs speed_floor below {floor_min}, which "
+                     f"is outside the allowed range\".")
     return f"""Fixing a crash (a real driving failure):
   - Propose exactly ONE local change, aimed at the stretch where the car crashed. Do not use
     car-wide settings in "changes" (target_speed, penalties, coefficients) for a crash: a
     car-wide change slows every lap (about 5 s per lap in tests) to fix one corner.
   - The two local options:
-    (a) speed_plan: entries for a few waypoints before the crash up to the crash waypoint,
+    (a) speed_plan: entries from {-sp_lo} waypoints before the crash to {sp_hi} after it,
         e.g. {{"40": 7.0, "44": 7.0}}. Each value must be between speed_floor ({floor}) and
         {limits.SPEED_PLAN_MAX}, and below the crash speed to help. It can never go below
         speed_floor, so it can't help a car that is already at the floor.
-    (b) curriculum: spawn_waypoints {near} to {far} waypoints before the crash, so the car
-        practises that stretch more often; spawn_mix above 0 and at most {limits.SPAWN_MIX_MAX}.
+    (b) curriculum: spawn_waypoints {-sw_hi} to {-sw_lo} waypoints BEFORE the crash (never at or
+        after it), so the car practises driving into that stretch more often; spawn_mix above
+        0 and at most {limits.SPAWN_MIX_MAX}.
+  - The failure checklist at the end of the data gives the allowed waypoints for each crash.
   - Check the crash speed first. If floor_limited is true (the car was at speed_floor and the
     policy asked for less), a speed_plan can't help and the real fix is a lower speed_floor;
     {floor_fix} You may still propose practice starts (b) for it.
@@ -162,13 +167,28 @@ def summarize_analysis(analysis: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def allowed_changes(analysis: Dict[str, Any]) -> List[str]:
+    """Car-wide ``changes`` keys the post-loop agent may propose.
+
+    None, except speed_floor when a crash was floor-limited and Ananth's
+    range allows going below the current floor (Ananth, 2026-11-28: fix
+    crashes locally; a car-wide penalty cost about 5 s per lap).
+    """
+    if (limits.can_lower_speed_floor()
+            and any(c.get("floor_limited") for c in analysis.get("crashes", []))):
+        return ["speed_floor"]
+    return []
+
+
 def build_json_schema(analysis: Dict[str, Any],
                       max_changes: int = DEFAULT_MAX_CHANGES) -> Dict[str, Any]:
     """Ananth's schema, tightened for the post-loop agent.
 
     Extra rules (all still valid under ``parse_recommendation``): source_model
     and track are fixed to this run, ``diagnoses`` must be non-empty and use a
-    cause from CAUSES, and ``verified`` is always false (step 4 sets it).
+    cause from CAUSES, and ``verified`` is always false (step 4 sets it). ``changes`` only
+    accepts the keys from :func:`allowed_changes` (usually none: fixes are
+    local).
     Every top-level key is required so the model can't skip a section.
     """
     schema = copy.deepcopy(recommendation_json_schema(
@@ -181,15 +201,44 @@ def build_json_schema(analysis: Dict[str, Any],
     diag["properties"]["cause"] = {"type": "string", "enum": list(CAUSES)}
     diag["properties"]["verified"] = {"type": "boolean", "enum": [False]}
     diag["required"] = ["waypoints", "cause", "evidence", "verified"]
+    allowed = allowed_changes(analysis)
+    props["changes"]["properties"] = {k: v for k, v in props["changes"]["properties"].items()
+                                      if k in allowed}
+    if not allowed:
+        props["changes"]["maxProperties"] = 0
     schema["required"] = list(props)
     return schema
+
+
+def crash_todo(crash: Dict[str, Any], n_wp: int) -> str:
+    """Checklist line for one crash, with the waypoints its local fix may use."""
+    w = crash["waypoint"]
+    spawn = limits.window_text(w, n_wp, limits.SPAWN_WINDOW)
+    line = f"crash at waypoint {w} (lap {crash['lap']}): "
+    if crash.get("floor_limited"):
+        line += (f"floor_limited is true (speed {crash['speed']} at speed_floor "
+                 f"{crash['speed_floor']}, policy asked for {crash['speed_cmd_raw_mean_last_1s']}): "
+                 f"no speed_plan; practice starts may use waypoints {spawn}")
+        if not limits.can_lower_speed_floor():
+            line += "; do not change speed_floor"
+    else:
+        plan = limits.window_text(w, n_wp, limits.SPEED_PLAN_WINDOW)
+        line += f"speed_plan may use waypoints {plan}; practice starts may use waypoints {spawn}"
+    return line
 
 
 def build_messages(analysis: Dict[str, Any],
                    max_changes: int = DEFAULT_MAX_CHANGES) -> List[Dict[str, str]]:
     n_wp = analysis["track_info"]["num_waypoints"]
-    whitelist = "\n".join(f"  - {k}: current {s.default}, allowed {s.low} to {s.high}"
-                          for k, s in WHITELIST.items())
+    allowed = allowed_changes(analysis)
+    if allowed:
+        settings = ("  - changes: only " + ", ".join(
+            f"{k} (current {WHITELIST[k].default}, allowed {WHITELIST[k].low} to "
+            f"{WHITELIST[k].high}, and only to lower it)" for k in allowed)
+            + "; leave changes empty {} otherwise.")
+    else:
+        settings = ('  - changes: must be empty {}. Car-wide settings are not changed by this agent;\n'
+                    '    use the local options below.')
     causes = "\n".join(f"  - {k}: {v}." for k, v in CAUSES.items())
     system = f"""You are the post-training analyst for an F1TENTH racing car trained with PPO.
 You read lap telemetry analysis and write ONE JSON recommendation for the next training run.
@@ -210,9 +259,9 @@ Rules:
     affected stretch ([w, w] for a single waypoint).
   - evidence: only numbers copied exactly from the data, using the data's field names.
   - verified: always false (a separate checker sets it).
-  - Settings you may change (at most {max_changes} changes in total; each key in "changes"
-    counts as one, a non-empty curriculum counts as one, a non-empty speed_plan counts as one):
-{whitelist}
+  - At most {max_changes} changes in total (each key in "changes" counts as one, a non-empty
+    curriculum counts as one, a non-empty speed_plan counts as one).
+{settings}
   - curriculum: spawn_waypoints are indices 0-{n_wp - 1},
     spawn_mix 0 to {limits.SPAWN_MIX_MAX}; use both or neither.
   - speed_plan: waypoint index (as a string) -> target speed, from speed_floor to {limits.SPEED_PLAN_MAX}.
@@ -225,7 +274,7 @@ Rules:
 
 {crash_fix_rules(n_wp)}"""
     summary = summarize_analysis(analysis)
-    todo = ([f"crash at waypoint {c['waypoint']} (lap {c['lap']})" for c in summary["crashes"]]
+    todo = ([crash_todo(c, n_wp) for c in summary["crashes"]]
             + [f"missed waypoint {m['waypoint']} (laps {m['laps']})"
                for m in summary["missed_waypoints"]]
             + [f"stuck at waypoint {s['waypoint']} (lap {s['lap']})" for s in summary["stuck"]])
@@ -294,7 +343,7 @@ class DummyBackend(Backend):
                               "verified": False})
         curriculum = {}
         if data["crashes"]:
-            spawn = (data["crashes"][0]["waypoint"] - limits.SPAWN_BEFORE_WP[0]) % data["num_waypoints"]
+            spawn = (data["crashes"][0]["waypoint"] - 4) % data["num_waypoints"]
             curriculum = {"spawn_waypoints": [spawn], "spawn_mix": 0.2}
         reply = {"schema_version": SCHEMA_VERSION, "source_model": data["source_model"],
                  "track": data["track"], "diagnoses": diagnoses, "changes": {},
@@ -370,8 +419,12 @@ def make_backend(name: str, **kwargs) -> Backend:
 # --------------------------------------------------------------------------
 
 def recommend(analysis: Dict[str, Any], backend: Backend, max_retries: int = 2,
-              max_changes: int = DEFAULT_MAX_CHANGES) -> Dict[str, Any]:
+              max_changes: int = DEFAULT_MAX_CHANGES,
+              check: Optional[Callable[[Dict[str, Any]], List[str]]] = None) -> Dict[str, Any]:
     """Ask the backend for a recommendation, validating and retrying on errors.
+
+    ``check`` is an optional extra test run after Ananth's loader (run.py
+    passes the step 4 verifier); its errors are sent back for a retry too.
 
     Returns a dict with ``recommendation`` (validated document, or None if
     every attempt failed), ``attempts`` (each raw reply, its errors, timing),
@@ -396,9 +449,11 @@ def recommend(analysis: Dict[str, Any], backend: Backend, max_retries: int = 2,
         except SchemaError as exc:
             errors = exc.errors
         else:
-            attempt["errors"] = []
-            return {"recommendation": rec.to_dict(), "attempts": attempts,
-                    "total_s": round(time.perf_counter() - t_start, 2)}
+            errors = check(rec.to_dict()) if check else []
+            if not errors:
+                attempt["errors"] = []
+                return {"recommendation": rec.to_dict(), "attempts": attempts,
+                        "total_s": round(time.perf_counter() - t_start, 2)}
         attempt["errors"] = errors
         messages = messages + [
             {"role": "assistant", "content": text},
@@ -406,6 +461,13 @@ def recommend(analysis: Dict[str, Any], backend: Backend, max_retries: int = 2,
              + "\n- ".join(errors) + "\nReply with a corrected recommendation JSON only."}]
     return {"recommendation": None, "attempts": attempts,
             "total_s": round(time.perf_counter() - t_start, 2)}
+
+
+def verifier_check(analysis: Dict[str, Any]) -> Callable[[Dict[str, Any]], List[str]]:
+    """The step 4 verifier as a ``check`` for :func:`recommend`."""
+    from src.post_loop.verify import verify
+
+    return lambda rec: verify(rec, analysis).errors
 
 
 def score(recommendation: Optional[Dict[str, Any]],
@@ -453,6 +515,8 @@ def main(argv=None):
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--max-retries", type=int, default=2)
     p.add_argument("--trials", type=int, default=1, help="ask this many times (timing / consistency)")
+    p.add_argument("--no-verify", action="store_true",
+                   help="don't send step 4 verifier errors back to the LLM for a retry")
     p.add_argument("--expect", action="append", metavar="WP:CAUSE",
                    help="known answer to score against, e.g. 146:misplaced_waypoint")
     p.add_argument("--out", default=None, help="where to write results (default: <run>/llm_results.json)")
@@ -471,7 +535,8 @@ def main(argv=None):
         backend = make_backend(args.backend, **kwargs)
         if args.backend == "openai" and args.temperature > 0:
             backend.seed = i     # different but reproducible samples per trial
-        r = recommend(analysis, backend, max_retries=args.max_retries)
+        r = recommend(analysis, backend, max_retries=args.max_retries,
+                      check=None if args.no_verify else verifier_check(analysis))
         r["score"] = score(r["recommendation"], expected)
         trials.append(r)
         n_att = len(r["attempts"])
