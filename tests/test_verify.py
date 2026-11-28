@@ -174,6 +174,82 @@ class WrongAnswersTest(unittest.TestCase):
         self.assertRejected(edited(lambda r: r.update(source_model="other")), "source_model:")
 
 
+#: ANALYSIS with the wp 44 crash recorded as floor-limited (as in the real run).
+FLOOR_ANALYSIS = copy.deepcopy(ANALYSIS)
+FLOOR_ANALYSIS["crashes"][0].update(speed_floor=6.5, speed_cmd_raw_mean_last_1s=0.73,
+                                    floor_limited=True)
+
+
+def floor_rec(**fields):
+    """GOOD, with the wp 44 crash diagnosed as speed_floor_limit, plus ``fields``."""
+    rec = edited(lambda r: r["diagnoses"][0].update(
+        cause="speed_floor_limit",
+        evidence={"speed": 6.5, "speed_floor": 6.5, "speed_cmd_raw_mean_last_1s": 0.73,
+                  "floor_limited": 1.0, "heading_change_deg": 192.0}))
+    rec.update(fields)
+    return rec
+
+
+class LocalFixTest(unittest.TestCase):
+    """Check 5: one local fix near the crash (Ananth, 2026-11-28)."""
+
+    def test_floor_limit_with_practice_starts_passes(self):
+        rec = floor_rec(curriculum={"spawn_waypoints": [40], "spawn_mix": 0.2})
+        r = verify(rec, FLOOR_ANALYSIS)
+        self.assertTrue(r.ok, r.errors)
+        self.assertEqual(r.warnings, [])
+
+    def test_floor_limit_on_a_crash_that_was_not_at_the_floor_is_rejected(self):
+        r = verify(edited(lambda r: r["diagnoses"][0].update(cause="speed_floor_limit")), ANALYSIS)
+        self.assertFalse(r.ok)
+        self.assertIn("no crash at waypoints [44, 44] was recorded as floor_limited",
+                      "\n".join(r.errors))
+
+    def test_speed_plan_at_a_floor_limited_crash_is_rejected(self):
+        r = verify(floor_rec(speed_plan={"41": 6.5}), FLOOR_ANALYSIS)
+        self.assertFalse(r.ok)
+        self.assertIn("can't go below it", "\n".join(r.errors))
+
+    def test_speed_plan_near_an_ordinary_crash_passes(self):
+        r = verify(edited(lambda r: r.update(speed_plan={"40": 6.8, "44": 6.8})), ANALYSIS)
+        self.assertTrue(r.ok, r.errors)
+
+    def test_far_away_fixes_are_rejected(self):
+        r = verify(edited(lambda r: r.update(speed_plan={"100": 7.0},
+                                             curriculum={"spawn_waypoints": [10], "spawn_mix": 0.2})),
+                   ANALYSIS)
+        self.assertFalse(r.ok)
+        text = "\n".join(r.errors)
+        self.assertIn("speed_plan.100: not near", text)
+        self.assertIn("spawn_waypoints: 10 is not near", text)
+
+    def test_spawn_near_a_missed_waypoint_only_is_rejected(self):
+        # A misplaced waypoint is a track-data problem; practice won't fix it.
+        r = verify(edited(lambda r: r.update(curriculum={"spawn_waypoints": [142], "spawn_mix": 0.2})),
+                   ANALYSIS)
+        self.assertFalse(r.ok)
+
+    def test_window_wraps_past_the_finish_line(self):
+        analysis = copy.deepcopy(ANALYSIS)
+        analysis["crashes"][0]["waypoint"] = 2
+        analysis["crash_segments"][0]["waypoints"] = [2, 2]
+        rec = edited(lambda r: r["diagnoses"][0].update(waypoints=[2, 2]))
+        rec["curriculum"] = {"spawn_waypoints": [147], "spawn_mix": 0.2}
+        self.assertTrue(verify(rec, analysis).ok, verify(rec, analysis).errors)
+
+    def test_car_wide_change_is_a_warning(self):
+        r = verify(edited(lambda r: r.update(changes={"steering_penalty_w": 2.5})), ANALYSIS)
+        self.assertTrue(r.ok)
+        self.assertIn("changes.steering_penalty_w: car-wide change", "\n".join(r.warnings))
+
+    def test_two_local_changes_is_a_warning(self):
+        r = verify(edited(lambda r: r.update(speed_plan={"42": 6.8},
+                                             curriculum={"spawn_waypoints": [40], "spawn_mix": 0.2})),
+                   ANALYSIS)
+        self.assertTrue(r.ok, r.errors)
+        self.assertIn("more than one local change", "\n".join(r.warnings))
+
+
 class CheckNumberTest(unittest.TestCase):
     def test_bool_counts_as_0_or_1(self):
         pool = {"blind": [0.0]}

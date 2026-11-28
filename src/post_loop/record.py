@@ -11,6 +11,7 @@ Usage (from the repo root):
 """
 import argparse
 import json
+import shutil
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -18,7 +19,7 @@ from pathlib import Path
 import gym
 import numpy as np
 
-from src.post_loop.tracks import REPO_ROOT, get_track, load_waypoints
+from src.post_loop.tracks import REPO_ROOT, RUN_WAYPOINTS, get_track, load_waypoints
 
 # wrapper.py and render_ppo_lap.py live at the repo root.
 if str(REPO_ROOT) not in sys.path:
@@ -27,7 +28,7 @@ from wrapper import F1TenthWrapper  # noqa: E402
 
 SIM_DT = 0.01                # seconds per simulator step
 STAGNATION_STEPS = 2000      # wrapper ends the episode after this many steps with no waypoint
-SPEED_FLOOR, SPEED_CAP = 6.5, 20.0   # clip applied inside wrapper.step()
+from src.post_loop.limits import SPEED_FLOOR, SPEED_PLAN_MAX as SPEED_CAP  # noqa: E402  clip inside wrapper.step()
 DEFAULT_POSE_NOISE = (0.3, 0.3, 0.05)  # max nudge in x (m), y (m), theta (rad)
 
 
@@ -163,6 +164,8 @@ def record_laps(model_path, track_name="cota", n_laps=10, seed=0, max_steps=1000
     out_root = Path(out_root) if out_root else REPO_ROOT / "post_loop_runs"
     out_dir = out_root / f"{model_path.stem}__{track.name}__{stamp}"
     out_dir.mkdir(parents=True, exist_ok=False)
+    # Keep the waypoints this run drove, so analysis stays right if the CSV is fixed later.
+    shutil.copyfile(REPO_ROOT / track.waypoints_csv, out_dir / RUN_WAYPOINTS)
 
     rng = np.random.default_rng(seed)
     laps = []

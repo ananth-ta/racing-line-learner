@@ -2,11 +2,14 @@
 
 Run from the repo root:  python -m unittest tests.test_llm
 """
+import copy
 import json
 import threading
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+from src.post_loop import limits
 from src.post_loop.llm import (
     CAUSES,
     DummyBackend,
@@ -81,6 +84,32 @@ class TestDummyBackend(unittest.TestCase):
         self.assertIsNotNone(r["recommendation"])
         self.assertEqual(len(r["attempts"]), 1)
         self.assertTrue(all(s["correct"] for s in score(r["recommendation"], EXPECTED).values()))
+
+
+class TestLocalFixPrompt(unittest.TestCase):
+    """The crash-fix rules follow limits.py (Ananth's ranges)."""
+
+    def test_floor_limited_crash_is_flagged_in_the_prompt(self):
+        a = copy.deepcopy(ANALYSIS)
+        a["crashes"][0].update(speed_floor=6.5, speed_cmd_raw_mean_last_1s=0.73, floor_limited=True)
+        msgs = build_messages(a)
+        self.assertIn('"floor_limited": true', msgs[1]["content"])
+        self.assertIn("speed_floor can't go below 6.5", msgs[0]["content"])
+        self.assertIn("Propose exactly ONE local change", msgs[0]["content"])
+
+    def test_dummy_floor_limited_crash(self):
+        a = copy.deepcopy(ANALYSIS)
+        a["crashes"][0].update(speed_floor=6.5, speed_cmd_raw_mean_last_1s=0.73, floor_limited=True)
+        rec = recommend(a, DummyBackend())["recommendation"]
+        self.assertTrue(score(rec, {44: "speed_floor_limit", 146: "misplaced_waypoint"})[44]["correct"])
+        self.assertEqual(rec["curriculum"], {"spawn_waypoints": [41], "spawn_mix": 0.2})
+        self.assertEqual(rec["changes"], {})
+
+    def test_widened_range_lets_the_llm_lower_the_floor(self):
+        with mock.patch.object(limits, "SPEED_FLOOR_MIN", 5.0):
+            system = build_messages(ANALYSIS)[0]["content"]
+        self.assertIn("changes.speed_floor between 5.0 and 6.5", system)
+        self.assertNotIn("can't go below", system)
 
 
 class TestScore(unittest.TestCase):

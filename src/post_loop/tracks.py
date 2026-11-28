@@ -47,10 +47,22 @@ def get_track(name: str) -> Track:
     return TRACKS[name]
 
 
-def load_waypoints(track: Track) -> np.ndarray:
-    """Return waypoints as an (N, 2) array of x, y in metres, in CSV order."""
+#: Name of the waypoint copy record.py saves in each run folder.
+RUN_WAYPOINTS = "waypoints.csv"
+
+
+def load_waypoints(track: Track, run_dir=None) -> np.ndarray:
+    """Return waypoints as an (N, 2) array of x, y in metres, in CSV order.
+
+    If ``run_dir`` holds a ``waypoints.csv`` (saved by record.py), that copy
+    is used: it is what the car actually drove, even if the track's CSV in
+    the repo has been fixed since.
+    """
+    path = REPO_ROOT / track.waypoints_csv
+    if run_dir is not None and (Path(run_dir) / RUN_WAYPOINTS).exists():
+        path = Path(run_dir) / RUN_WAYPOINTS
     rows = []
-    with open(REPO_ROOT / track.waypoints_csv, newline="") as f:
+    with open(path, newline="") as f:
         reader = csv.reader(f)
         next(reader, None)  # header
         for row in reader:

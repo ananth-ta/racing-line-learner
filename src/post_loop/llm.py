@@ -38,11 +38,10 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from src.post_loop import limits
 from src.racing_line_learner.schema import (
     DEFAULT_MAX_CHANGES,
     SCHEMA_VERSION,
-    SPAWN_MIX_MAX,
-    SPEED_PLAN_MAX,
     WHITELIST,
     SchemaError,
     parse_recommendation,
@@ -57,14 +56,50 @@ CAUSES = {
                           "cleared. The waypoint is in the wrong place, not the driving",
     "spin": "the car loses control: its heading turns a large amount (about 90 degrees or "
             "more) in the last second before it crashes",
+    "speed_floor_limit": "a crash where floor_limited is true: the car was at speed_floor while "
+                         "the policy asked for a lower speed, so it could not slow down. Use this "
+                         "instead of spin or late_braking whenever floor_limited is true",
     "late_braking": "the wall was visible in time, but the car was too fast to stop or turn",
     "blind_corner": "the wall only became visible too late to stop (visibility check: blind)",
     "stagnation": "the car stops making progress without passing its target waypoint",
     "other": "none of the above fits",
 }
 
-SPEED_FLOOR_NOTE = ("The wrapper clamps the commanded speed to at least speed_floor "
-                    "(6.5 m/s), so the car can never slow below it.")
+SPEED_FLOOR_NOTE = (f"The wrapper clamps the commanded speed to at least speed_floor "
+                    f"({limits.SPEED_FLOOR} m/s), so the car can never slow below it.")
+
+
+def crash_fix_rules(n_waypoints: int) -> str:
+    """Prompt rules for fixing a crash: one local change (Ananth, 2026-11-28).
+
+    Built from limits.py, so widening Ananth's speed_floor range in
+    schema.WHITELIST changes what the LLM is told it may do.
+    """
+    floor, floor_min = limits.SPEED_FLOOR, limits.SPEED_FLOOR_MIN
+    near, far = limits.SPAWN_BEFORE_WP
+    if limits.can_lower_speed_floor():
+        floor_fix = (f"propose that fix: changes.speed_floor between {floor_min} and {floor} "
+                     f"(this is the only car-wide change allowed for a crash).")
+    else:
+        floor_fix = (f"but speed_floor can't go below {floor_min} in the allowed range, so do NOT "
+                     f"propose it. Instead say so: give the crash the cause speed_floor_limit, and "
+                     f"write in the rationale that the real fix needs speed_floor below "
+                     f"{floor_min}, which is outside the allowed range.")
+    return f"""Fixing a crash (a real driving failure):
+  - Propose exactly ONE local change, aimed at the stretch where the car crashed. Do not use
+    car-wide settings in "changes" (target_speed, penalties, coefficients) for a crash: a
+    car-wide change slows every lap (about 5 s per lap in tests) to fix one corner.
+  - The two local options:
+    (a) speed_plan: entries for a few waypoints before the crash up to the crash waypoint,
+        e.g. {{"40": 7.0, "44": 7.0}}. Each value must be between speed_floor ({floor}) and
+        {limits.SPEED_PLAN_MAX}, and below the crash speed to help. It can never go below
+        speed_floor, so it can't help a car that is already at the floor.
+    (b) curriculum: spawn_waypoints {near} to {far} waypoints before the crash, so the car
+        practises that stretch more often; spawn_mix above 0 and at most {limits.SPAWN_MIX_MAX}.
+  - Check the crash speed first. If floor_limited is true (the car was at speed_floor and the
+    policy asked for less), a speed_plan can't help and the real fix is a lower speed_floor;
+    {floor_fix} You may still propose practice starts (b) for it.
+  - Waypoint indices wrap around: the waypoints before 1 are 0, {n_waypoints - 1}, {n_waypoints - 2}, ..."""
 
 
 # --------------------------------------------------------------------------
@@ -89,6 +124,9 @@ def summarize_analysis(analysis: Dict[str, Any]) -> Dict[str, Any]:
             "heading_change_deg": c["heading_change_deg"],
             "visible_m": v.get("visible_m"), "required_brake_m": v.get("required_brake_m"),
             "blind": v.get("blind"),
+            "speed_floor": c.get("speed_floor"),
+            "speed_cmd_raw_mean_last_1s": c.get("speed_cmd_raw_mean_last_1s"),
+            "floor_limited": c.get("floor_limited"),
         })
     missed: Dict[int, Dict[str, Any]] = {}
     for m in analysis.get("missed_waypoints", []):
@@ -149,6 +187,7 @@ def build_json_schema(analysis: Dict[str, Any],
 
 def build_messages(analysis: Dict[str, Any],
                    max_changes: int = DEFAULT_MAX_CHANGES) -> List[Dict[str, str]]:
+    n_wp = analysis["track_info"]["num_waypoints"]
     whitelist = "\n".join(f"  - {k}: current {s.default}, allowed {s.low} to {s.high}"
                           for k, s in WHITELIST.items())
     causes = "\n".join(f"  - {k}: {v}." for k, v in CAUSES.items())
@@ -174,15 +213,17 @@ Rules:
   - Settings you may change (at most {max_changes} changes in total; each key in "changes"
     counts as one, a non-empty curriculum counts as one, a non-empty speed_plan counts as one):
 {whitelist}
-  - curriculum: spawn_waypoints are indices 0-{analysis['track_info']['num_waypoints'] - 1},
-    spawn_mix 0 to {SPAWN_MIX_MAX}; use both or neither.
-  - speed_plan: waypoint index (as a string) -> target speed, from speed_floor to {SPEED_PLAN_MAX}.
+  - curriculum: spawn_waypoints are indices 0-{n_wp - 1},
+    spawn_mix 0 to {limits.SPAWN_MIX_MAX}; use both or neither.
+  - speed_plan: waypoint index (as a string) -> target speed, from speed_floor to {limits.SPEED_PLAN_MAX}.
   - None of these settings can move a waypoint. If a failure is caused by the track data
     itself, diagnose it, but do not propose a change for it; say in the rationale that the
     waypoint file needs fixing.
   - Prefer no change over a change you can't justify from the data. Empty objects are fine.
   - rationale: a few short sentences.
-  - schema_version is {SCHEMA_VERSION}."""
+  - schema_version is {SCHEMA_VERSION}.
+
+{crash_fix_rules(n_wp)}"""
     summary = summarize_analysis(analysis)
     todo = ([f"crash at waypoint {c['waypoint']} (lap {c['lap']})" for c in summary["crashes"]]
             + [f"missed waypoint {m['waypoint']} (laps {m['laps']})"
@@ -215,9 +256,11 @@ class Backend:
 class DummyBackend(Backend):
     """No model. Rule-based answer built from the analysis in the prompt.
 
-    Rules: every missed waypoint -> misplaced_waypoint; a crash whose heading
-    turned >= 90 deg -> spin; a blind crash -> blind_corner; any other crash
-    -> late_braking. It proposes no changes.
+    Rules: every missed waypoint -> misplaced_waypoint; a floor-limited crash
+    -> speed_floor_limit; a crash whose heading turned >= 90 deg -> spin; a
+    blind crash -> blind_corner; any other crash -> late_braking. For the
+    first crash it proposes one local change: practice starts a few
+    waypoints before it.
     """
 
     name = "dummy"
@@ -234,7 +277,9 @@ class DummyBackend(Backend):
                               "verified": False})
         for c in data["crashes"]:
             w = c["waypoint"]
-            if c["heading_change_deg"] >= 90:
+            if c.get("floor_limited"):
+                cause = "speed_floor_limit"
+            elif c["heading_change_deg"] >= 90:
                 cause = "spin"
             elif c["blind"]:
                 cause = "blind_corner"
@@ -247,10 +292,15 @@ class DummyBackend(Backend):
         if not diagnoses:
             diagnoses.append({"waypoints": [0, 0], "cause": "other", "evidence": {},
                               "verified": False})
+        curriculum = {}
+        if data["crashes"]:
+            spawn = (data["crashes"][0]["waypoint"] - limits.SPAWN_BEFORE_WP[0]) % data["num_waypoints"]
+            curriculum = {"spawn_waypoints": [spawn], "spawn_mix": 0.2}
         reply = {"schema_version": SCHEMA_VERSION, "source_model": data["source_model"],
                  "track": data["track"], "diagnoses": diagnoses, "changes": {},
-                 "curriculum": {}, "speed_plan": {},
-                 "rationale": "Rule-based dummy backend; no changes proposed."}
+                 "curriculum": curriculum, "speed_plan": {},
+                 "rationale": "Rule-based dummy backend; practice starts before the first crash."
+                 if curriculum else "Rule-based dummy backend; no changes proposed."}
         return json.dumps(reply), {}
 
 

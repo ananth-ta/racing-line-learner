@@ -20,6 +20,16 @@ Checks, in order:
      A field name that isn't in the data is rejected: it can't be checked.
   4. A recorded failure that no diagnosis covers is a WARNING, not a
      rejection (the recommendation can still be applied).
+  5. Local fixes (Ananth, 2026-11-28; limits in ``limits.py``):
+       * a ``speed_floor_limit`` diagnosis must cover a crash recorded as
+         ``floor_limited`` (at the speed floor while the policy asked for less);
+       * every speed_plan entry and spawn waypoint must lie near a diagnosed
+         crash or stuck lap: from LOCAL_BEFORE_WP before it to
+         LOCAL_AFTER_WP after it;
+       * a speed_plan entry near a floor-limited crash only is rejected: it
+         can't go below the floor, so it can't slow the car there;
+       * car-wide ``changes`` (other than lowering speed_floor for a
+         floor-limited crash) and more than one local change are WARNINGS.
 
 A recommendation that passes gets ``verified: true`` on every diagnosis.
 
@@ -40,6 +50,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set
 
+from src.post_loop import limits
 from src.racing_line_learner.schema import SchemaError, parse_recommendation
 
 #: Rounding tolerance: a cited number may differ from the data by this much.
@@ -188,6 +199,11 @@ def verify(rec: Any, analysis: Dict[str, Any]) -> VerifyResult:
             if problem:
                 errors.append(f"{path}.evidence.{key}: {problem}")
 
+    # 5. Local fixes.
+    local_errors, local_warnings = check_local_fix(rec, analysis, covered)
+    errors.extend(local_errors)
+    warnings.extend(local_warnings)
+
     # 4. Failures nobody explained: warn only.
     for kind in EVENT_KINDS:
         for event in analysis.get(kind, []):
@@ -202,6 +218,61 @@ def verify(rec: Any, analysis: Dict[str, Any]) -> VerifyResult:
     for diag in verified.get("diagnoses", []):
         diag["verified"] = True
     return VerifyResult(True, errors, warnings, verified)
+
+
+def near(wp: int, centre: int, n_waypoints: int) -> bool:
+    """True if ``wp`` is within the local window around ``centre`` (wrapping)."""
+    ahead = (wp - centre) % n_waypoints        # how far wp is after centre
+    behind = (centre - wp) % n_waypoints       # how far wp is before centre
+    return behind <= limits.LOCAL_BEFORE_WP or ahead <= limits.LOCAL_AFTER_WP
+
+
+def check_local_fix(rec: Dict[str, Any], analysis: Dict[str, Any], covered: Set[int]):
+    """Check 5: the proposed fix is local to a diagnosed driving failure. Returns (errors, warnings)."""
+    n = analysis["track_info"]["num_waypoints"]
+    errors: List[str] = []
+    warnings: List[str] = []
+    crashes = analysis.get("crashes", [])
+
+    for i, diag in enumerate(rec.get("diagnoses", [])):
+        if diag["cause"] != "speed_floor_limit":
+            continue
+        wps = waypoint_range(diag["waypoints"][0], diag["waypoints"][1], n)
+        if not any(c.get("floor_limited") and c["waypoint"] in wps for c in crashes):
+            errors.append(f"diagnoses[{i}]: cause speed_floor_limit, but no crash at waypoints "
+                          f"{diag['waypoints']} was recorded as floor_limited")
+
+    # Driving failures a local fix may target: diagnosed crashes and stuck laps.
+    targets = [(e["waypoint"], bool(e.get("floor_limited")))
+               for kind in ("crashes", "stuck") for e in analysis.get(kind, [])
+               if e.get("waypoint") in covered]
+
+    for key in rec.get("speed_plan", {}):
+        wp = int(key)
+        nearby = [limited for w, limited in targets if near(wp, w, n)]
+        if not nearby:
+            errors.append(f"speed_plan.{key}: not near any diagnosed crash or stuck lap "
+                          f"(a local fix must be {limits.LOCAL_BEFORE_WP} waypoints before "
+                          f"to {limits.LOCAL_AFTER_WP} after one)")
+        elif all(nearby):
+            errors.append(f"speed_plan.{key}: the crash here was already at the "
+                          f"{limits.SPEED_FLOOR} m/s speed floor, and a speed_plan can't go "
+                          f"below it, so it can't slow the car")
+    for wp in rec.get("curriculum", {}).get("spawn_waypoints", []):
+        if not any(near(wp, w, n) for w, _ in targets):
+            errors.append(f"curriculum.spawn_waypoints: {wp} is not near any diagnosed crash "
+                          f"or stuck lap")
+
+    any_floor_limited = any(limited for _, limited in targets)
+    for key, value in rec.get("changes", {}).items():
+        if key == "speed_floor" and value < limits.SPEED_FLOOR and any_floor_limited:
+            continue
+        warnings.append(f"changes.{key}: car-wide change; a local fix (speed_plan or "
+                        f"practice starts) is preferred")
+    n_local = bool(rec.get("speed_plan")) + bool(rec.get("curriculum", {}).get("spawn_waypoints"))
+    if n_local > 1:
+        warnings.append("more than one local change proposed (one is preferred)")
+    return errors, warnings
 
 
 def load_candidates(path: Path) -> List[Optional[Dict[str, Any]]]:

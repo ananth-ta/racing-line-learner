@@ -7,6 +7,8 @@ For every crash it works out:
   * how sharp that part of the track is (curvature from the waypoint line)
   * a visibility check: how far the car could see straight ahead (ray-cast
     on the map image) compared with the distance it needed to stop
+  * a speed-floor check: was the car at the speed floor while the policy
+    asked for less (then only a lower speed_floor can slow it down)
 Crashes are then grouped into track segments, and "stuck" laps are listed
 separately because they need a different fix.
 
@@ -24,6 +26,7 @@ import numpy as np
 import yaml
 from PIL import Image
 
+from src.post_loop.limits import FLOOR_LOOKBACK_S, FLOOR_NEAR_MPS, SPEED_FLOOR
 from src.post_loop.tracks import get_track, load_waypoints
 
 A_MAX = 9.51           # m/s^2, simulator's max deceleration (f110_env default params)
@@ -172,6 +175,27 @@ def crash_event(lap, tel, wps, kappa, ray):
         # less meaningful than it is for a car driving into a wall.
         "heading_change_deg": heading_change_deg(tel),
         "visibility": visibility_check(tel, ray),
+        **speed_floor_check(tel),
+    }
+
+
+def speed_floor_check(tel):
+    """Was the car held at the speed floor while the policy wanted to go slower?
+
+    The wrapper clamps the commanded speed to at least SPEED_FLOOR, so if the
+    policy's raw command over the last second averaged below the floor and
+    the car was at the floor when it crashed, slowing down was impossible:
+    a speed_plan can't go below the floor either. Only a lower speed_floor
+    would let it slow down.
+    """
+    start = max(0, len(tel["speed"]) - int(FLOOR_LOOKBACK_S / SIM_DT))
+    speed = float(tel["speed"][-1])
+    cmd = float(np.mean(tel["speed_cmd_raw"][start:]))
+    at_floor = speed <= SPEED_FLOOR + FLOOR_NEAR_MPS
+    return {
+        "speed_floor": SPEED_FLOOR,
+        "speed_cmd_raw_mean_last_1s": round(cmd, 2),
+        "floor_limited": bool(at_floor and cmd < SPEED_FLOOR),
     }
 
 
@@ -255,7 +279,7 @@ def analyze_run(run_dir):
     run_dir = Path(run_dir)
     meta = json.loads((run_dir / "laps.json").read_text())
     track = get_track(meta["track"])
-    wps = load_waypoints(track)
+    wps = load_waypoints(track, run_dir)   # the waypoints this run was driven with
     kappa = waypoint_curvature(wps)
     ray = MapRaycaster(track)
 
@@ -318,6 +342,9 @@ def print_report(a):
               f"turned {c['heading_change_deg']} deg in last {v['lookback_s']}s; "
               f"{v['lookback_s']}s before: visible {v['visible_m']} m vs brake "
               f"{v['required_brake_m']} m ({stop})")
+        if c["floor_limited"]:
+            print(f"    at the {c['speed_floor']} m/s speed floor while the policy asked for "
+                  f"{c['speed_cmd_raw_mean_last_1s']} m/s (mean, last 1 s): it could not slow down")
     for st in a["stuck"]:
         print(f"  stuck: lap {st['lap']} at waypoint {st['waypoint']}")
     for m in a["missed_waypoints"]:
