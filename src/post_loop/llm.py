@@ -2,7 +2,15 @@
 
 The LLM reads a compact summary of analysis.json (step 2) and replies with
 one ``recommendations.json`` document in Ananth's shared format
-(``src/racing_line_learner/schema.py``). Three layers keep the reply in shape:
+(``src/racing_line_learner/schema.py``), in the version that fits the model
+(analysis.json ``recommendation_schema``, from settings.py):
+  * version 1 (legacy models such as ppo_final_3): local fixes with
+    curriculum / speed_plan; speed_floor only lowered, and only if allowed.
+  * version 2 (preset v2 models): ``changes`` from WHITELIST_V2, each with
+    ``grounds`` naming the failures it fixes. For a crash only
+    spawn_corner_mix (corner practice), overspeed_coef or grip_margin
+    (Ananth, 2026-11-29), measured against the model's final settings.
+Three layers keep the reply in shape:
 
   1. JSON-schema mode: the request carries a JSON schema, and the server
      (llama.cpp, vLLM, ...) constrains decoding to it, so the reply is always
@@ -18,16 +26,17 @@ into a reply string:
   * ``DummyBackend``: no model; simple rules over analysis.json. For tests
     and as a baseline.
   * ``OpenAICompatBackend``: any server with an OpenAI-style
-    ``/v1/chat/completions`` endpoint, given by URL (llama.cpp's
-    ``llama-server``, vLLM, or a hosted API later).
+    ``/v1/chat/completions`` endpoint, given by URL: Ollama (the default,
+    ``http://127.0.0.1:11434/v1`` with Ananth's ``nemotron-e4b:latest``),
+    llama.cpp's ``llama-server`` (``--url http://127.0.0.1:8081/v1 --model
+    local``), vLLM, or a hosted API later.
 
 Standard library only, so it runs in the Python 3.8 ``f1tenth`` env or any
 newer Python, with no extra packages.
 
-Usage (from the repo root; start llama-server on port 8081 first, see
-colab_setup.sh. Port 8080 is taken by Colab itself, so 8081 is the default):
-    python -m src.post_loop.llm --run post_loop_runs/<folder> \\
-        --expect 146:misplaced_waypoint --expect 44:spin --trials 3
+Usage (from the repo root; colab_setup.sh starts Ollama on port 11434):
+    python -m src.post_loop.llm --run post_loop_runs/<folder> --trials 3
+    # llama-server instead:  --url http://127.0.0.1:8081/v1 --model local
 """
 import argparse
 import copy
@@ -43,10 +52,15 @@ from src.racing_line_learner.schema import (
     DEFAULT_MAX_CHANGES,
     SCHEMA_VERSION,
     WHITELIST,
+    WHITELIST_V2,
     SchemaError,
     parse_recommendation,
     recommendation_json_schema,
 )
+
+#: Default LLM server: Ollama's OpenAI-compatible endpoint with Ananth's model.
+DEFAULT_URL = "http://127.0.0.1:11434/v1"
+DEFAULT_MODEL = "nemotron-e4b:latest"
 
 #: Causes the post-loop agent may name. Ananth's schema allows any string;
 #: a fixed list makes answers comparable and lets us score them.
@@ -64,6 +78,19 @@ CAUSES = {
     "stagnation": "the car stops making progress without passing its target waypoint",
     "other": "none of the above fits",
 }
+
+#: Causes that can't happen with schema v2 models: v2 passes waypoints along the line (no
+#: capture radius to miss) and its 2 m/s floor never stops the car slowing for a corner.
+V1_ONLY_CAUSES = ("misplaced_waypoint", "speed_floor_limit")
+
+
+def schema_version_of(analysis: Dict[str, Any]) -> int:
+    return int(analysis.get("recommendation_schema", 1))
+
+
+def causes_for(version: int) -> Dict[str, str]:
+    return {k: v for k, v in CAUSES.items() if version < 2 or k not in V1_ONLY_CAUSES}
+
 
 SPEED_FLOOR_NOTE = (f"The wrapper clamps the commanded speed to at least speed_floor "
                     f"({limits.SPEED_FLOOR} m/s), so the car can never slow below it.")
@@ -118,10 +145,12 @@ def summarize_analysis(analysis: Dict[str, Any]) -> Dict[str, Any]:
     number is copied unchanged, so step 4 can check citations against it.
     """
     s = analysis["summary"]
+    version = schema_version_of(analysis)
     crashes = []
     for c in analysis.get("crashes", []):
         v = c.get("visibility", {})
-        crashes.append({
+        crash = {
+            "id": c.get("id", f"crash_wp{c['waypoint']}"),
             "lap": c["lap"], "mode": c["mode"], "waypoint": c["waypoint"],
             "speed": c["speed"], "steer_raw": c["steer_raw"],
             "steer_smoothed": c["steer_smoothed"],
@@ -129,10 +158,14 @@ def summarize_analysis(analysis: Dict[str, Any]) -> Dict[str, Any]:
             "heading_change_deg": c["heading_change_deg"],
             "visible_m": v.get("visible_m"), "required_brake_m": v.get("required_brake_m"),
             "blind": v.get("blind"),
-            "speed_floor": c.get("speed_floor"),
-            "speed_cmd_raw_mean_last_1s": c.get("speed_cmd_raw_mean_last_1s"),
-            "floor_limited": c.get("floor_limited"),
-        })
+        }
+        if version >= 2:
+            crash.update(corner=c.get("corner"), at_practice_corner=c.get("at_practice_corner"))
+        else:
+            crash.update(speed_floor=c.get("speed_floor"),
+                         speed_cmd_raw_mean_last_1s=c.get("speed_cmd_raw_mean_last_1s"),
+                         floor_limited=c.get("floor_limited"))
+        crashes.append(crash)
     missed: Dict[int, Dict[str, Any]] = {}
     for m in analysis.get("missed_waypoints", []):
         g = missed.setdefault(m["waypoint"], {"waypoint": m["waypoint"], "laps": [],
@@ -148,9 +181,11 @@ def summarize_analysis(analysis: Dict[str, Any]) -> Dict[str, Any]:
         for k in ("closest_approach_m", "distance_driven_after_m", "mean_speed_last_2s"):
             g[k + "_min"], g[k + "_max"] = min(g[k]), max(g[k])
             del g[k]
-    stuck = [{"lap": e.get("lap"), "waypoint": e.get("waypoint")}
+    stuck = [{"id": e.get("id", f"stuck_wp{e.get('waypoint')}"), "lap": e.get("lap"),
+              "waypoint": e.get("waypoint")}
              for e in analysis.get("stuck", [])]
-    return {
+    out = {
+        "recommendation_schema": version,
         "track": analysis["track"],
         "source_model": analysis["source_model"],
         "num_waypoints": analysis["track_info"]["num_waypoints"],
@@ -165,6 +200,26 @@ def summarize_analysis(analysis: Dict[str, Any]) -> Dict[str, Any]:
         "missed_waypoints": list(missed.values()),
         "stuck": stuck,
     }
+    if version >= 2:
+        out["current_settings"] = {k: analysis.get("current_settings", {}).get(k, WHITELIST_V2[k].default)
+                                   for k in limits.CRASH_LEVERS_V2}
+        out["practice_corners"] = analysis["track_info"].get("practice_corners", [])
+    return out
+
+
+def failure_ids(analysis: Dict[str, Any], kinds=("crashes", "missed_waypoints", "stuck")) -> List[str]:
+    """Ids of the recorded failures, in order, without repeats."""
+    ids: List[str] = []
+    for kind in kinds:
+        for e in analysis.get(kind, []):
+            if e.get("id") and e["id"] not in ids:
+                ids.append(e["id"])
+    return ids
+
+
+def allowed_changes_v2(analysis: Dict[str, Any]) -> List[str]:
+    """Schema v2: the crash levers, and only when something crashed (Ananth, 2026-11-29)."""
+    return list(limits.CRASH_LEVERS_V2) if analysis.get("crashes") else []
 
 
 def allowed_changes(analysis: Dict[str, Any]) -> List[str]:
@@ -191,16 +246,30 @@ def build_json_schema(analysis: Dict[str, Any],
     local).
     Every top-level key is required so the model can't skip a section.
     """
+    version = schema_version_of(analysis)
     schema = copy.deepcopy(recommendation_json_schema(
-        analysis["track_info"]["num_waypoints"], max_changes))
+        analysis["track_info"]["num_waypoints"], max_changes, version=version))
     props = schema["properties"]
     props["source_model"] = {"type": "string", "enum": [analysis["source_model"]]}
     props["track"] = {"type": "string", "enum": [analysis["track"]]}
     props["diagnoses"]["minItems"] = 1
     diag = props["diagnoses"]["items"]
-    diag["properties"]["cause"] = {"type": "string", "enum": list(CAUSES)}
+    diag["properties"]["cause"] = {"type": "string", "enum": list(causes_for(version))}
     diag["properties"]["verified"] = {"type": "boolean", "enum": [False]}
     diag["required"] = ["waypoints", "cause", "evidence", "verified"]
+    if version >= 2:
+        allowed = allowed_changes_v2(analysis)
+        crash_ids = failure_ids(analysis, ("crashes",))
+        props["changes"]["properties"] = {k: v for k, v in props["changes"]["properties"].items()
+                                          if k in allowed}
+        props["grounds"]["properties"] = {
+            k: {"type": "array", "minItems": 1, "items": {"type": "string", "enum": crash_ids}}
+            for k in allowed}
+        if not allowed:
+            props["changes"]["maxProperties"] = 0
+            props["grounds"]["maxProperties"] = 0
+        schema["required"] = list(props)
+        return schema
     allowed = allowed_changes(analysis)
     props["changes"]["properties"] = {k: v for k, v in props["changes"]["properties"].items()
                                       if k in allowed}
@@ -229,6 +298,8 @@ def crash_todo(crash: Dict[str, Any], n_wp: int) -> str:
 
 def build_messages(analysis: Dict[str, Any],
                    max_changes: int = DEFAULT_MAX_CHANGES) -> List[Dict[str, str]]:
+    if schema_version_of(analysis) >= 2:
+        return build_messages_v2(analysis, max_changes)
     n_wp = analysis["track_info"]["num_waypoints"]
     allowed = allowed_changes(analysis)
     if allowed:
@@ -287,6 +358,83 @@ Rules:
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
+def crash_todo_v2(crash_id: str, crashes: List[Dict[str, Any]]) -> str:
+    c = crashes[0]
+    laps = [x["lap"] for x in crashes]
+    corner = c.get("corner") or "?"
+    if c.get("at_practice_corner"):
+        helps = "corner practice (spawn_corner_mix) starts just before it"
+    else:
+        helps = "corner practice does NOT reach it (spawn_corner_mix would not help this crash)"
+    return f"{crash_id} (laps {laps}): in {corner}, at_practice_corner {str(bool(c.get('at_practice_corner'))).lower()}: {helps}"
+
+
+def build_messages_v2(analysis: Dict[str, Any],
+                      max_changes: int = DEFAULT_MAX_CHANGES) -> List[Dict[str, str]]:
+    """Prompt for preset v2 models and schema version 2 (Ananth, 2026-11-29)."""
+    n_wp = analysis["track_info"]["num_waypoints"]
+    floor = analysis.get("settings", {}).get("speed_floor", 2.0)
+    summary = summarize_analysis(analysis)
+    cur = summary["current_settings"]
+    corners = ", ".join(f"{p['corner']} (practice starts at waypoint {p['start_waypoint']}, covers "
+                        f"{p['waypoints'][0]}-{p['waypoints'][1]})" for p in summary["practice_corners"])
+    causes = "\n".join(f"  - {k}: {v}." for k, v in causes_for(2).items())
+    lo = {k: limits.v2_range(k) for k in limits.CRASH_LEVERS_V2}
+    if allowed_changes_v2(analysis):
+        settings = f"""Changes (only for crashes; one or two of these, nothing else):
+  - spawn_corner_mix (current {cur['spawn_corner_mix']}, allowed up to {lo['spawn_corner_mix'][1]}): share of
+    training episodes that start just before one of the tightest corners (corner practice). The practice
+    corners: {corners}. It only helps a crash whose at_practice_corner is true. Raise it above the current value.
+  - overspeed_coef (current {cur['overspeed_coef']}, allowed up to {lo['overspeed_coef'][1]}): penalty for driving
+    faster than grip_margin x the corner's grip limit. It makes the car more reliable everywhere, but costs
+    about {limits.OVERSPEED_LAP_COST} per lap, so prefer corner practice when it reaches the crash; use
+    overspeed_coef for crashes that corner practice does not reach. Raise it above the current value.
+  - grip_margin (current {cur['grip_margin']}, allowed {lo['grip_margin'][0]} to {lo['grip_margin'][1]}): lower is
+    more careful. It only acts through overspeed_coef: no effect at all while overspeed_coef is 0, unless you
+    also raise overspeed_coef in the same recommendation. Lower it below the current value.
+  - Never move a setting the other way, and never give its current value (that changes nothing).
+  - grounds: for every key in changes, list the ids of the crashes it fixes, from the checklist
+    (e.g. ["crash_wp44"]). No grounds for keys you don't change."""
+    else:
+        settings = """Changes: nothing crashed, so changes and grounds must both be empty {}."""
+    system = f"""You are the post-training analyst for an F1TENTH racing car trained with PPO (preset v2).
+You read lap telemetry analysis and write ONE JSON recommendation for the next training run.
+
+How a lap works: the car passes a waypoint as soon as it gets past it along the racing line (there is
+no capture radius, so a waypoint can't be missed). A lap ends on a crash, or after 20 s without progress.
+The policy commands its speed anywhere from {floor} m/s up to 20 m/s (5 m/s is its neutral command), so
+it can always slow down for a corner: a crash is a driving mistake, not a speed limit.
+
+Causes you may use:
+{causes}
+
+Rules:
+  - Explain EVERY failure in the data: write a diagnosis for every crash in "crashes" and every
+    entry in "stuck", even one that happened on a single lap. Different failure locations need
+    separate diagnoses.
+  - waypoints is [first, last] index of the affected stretch ([w, w] for a single waypoint), 0-{n_wp - 1}.
+  - evidence: only numbers copied exactly from the data, using the data's field names.
+  - verified: always false (a separate checker sets it).
+  - At most {max_changes} changes in total.
+  - Prefer no change over a change you can't justify from the data. Empty objects are fine.
+  - rationale: a few short sentences, in plain words.
+  - schema_version is 2.
+
+{settings}"""
+    by_id: Dict[str, List[Dict[str, Any]]] = {}
+    for c in summary["crashes"]:
+        by_id.setdefault(c["id"], []).append(c)
+    todo = ([crash_todo_v2(cid, cs) for cid, cs in by_id.items()]
+            + [f"{s['id']}: stuck at waypoint {s['waypoint']} (lap {s['lap']})" for s in summary["stuck"]])
+    checklist = ("Failures to diagnose (each needs its own diagnosis):\n- " + "\n- ".join(todo)
+                 if todo else "No failures were recorded.")
+    user = ("Analysis of the evaluation laps:\n"
+            + json.dumps(summary, indent=1)
+            + "\n\n" + checklist
+            + "\n\nReply with the recommendation JSON only.")
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
 # --------------------------------------------------------------------------
 # Backends
 # --------------------------------------------------------------------------
@@ -317,6 +465,8 @@ class DummyBackend(Backend):
     def complete(self, messages, json_schema):
         # The JSON (no blank lines inside) sits between the header line and the checklist.
         data = json.loads(messages[1]["content"].split("\n", 1)[1].split("\n\n", 1)[0])
+        if data.get("recommendation_schema", 1) >= 2:
+            return self._complete_v2(data), {}
         diagnoses = []
         for m in data["missed_waypoints"]:
             w = m["waypoint"]
@@ -352,20 +502,51 @@ class DummyBackend(Backend):
                  if curriculum else "Rule-based dummy backend; no changes proposed."}
         return json.dumps(reply), {}
 
+    @staticmethod
+    def _diagnose(c):
+        if c.get("floor_limited"):
+            return "speed_floor_limit"
+        if c["heading_change_deg"] >= 90:
+            return "spin"
+        return "blind_corner" if c["blind"] else "late_braking"
+
+    def _complete_v2(self, data):
+        """Schema v2: same diagnosis rules; corner practice for crashes it reaches."""
+        diagnoses = [{"waypoints": [c["waypoint"], c["waypoint"]], "cause": self._diagnose(c),
+                      "evidence": {"heading_change_deg": c["heading_change_deg"], "speed": c["speed"]},
+                      "verified": False} for c in data["crashes"]]
+        diagnoses += [{"waypoints": [s["waypoint"], s["waypoint"]], "cause": "stagnation",
+                       "evidence": {}, "verified": False} for s in data["stuck"]]
+        if not diagnoses:
+            diagnoses.append({"waypoints": [0, 0], "cause": "other", "evidence": {}, "verified": False})
+        changes, grounds = {}, {}
+        practised = sorted({c["id"] for c in data["crashes"] if c.get("at_practice_corner")})
+        cur = data["current_settings"]["spawn_corner_mix"]
+        if practised and cur < limits.v2_range("spawn_corner_mix")[1]:
+            changes["spawn_corner_mix"] = round(min(cur + 0.125, limits.v2_range("spawn_corner_mix")[1]), 4)
+            grounds["spawn_corner_mix"] = practised
+        reply = {"schema_version": 2, "source_model": data["source_model"], "track": data["track"],
+                 "diagnoses": diagnoses, "changes": changes, "grounds": grounds,
+                 "rationale": "Rule-based dummy backend; more corner practice for crashes it reaches."
+                 if changes else "Rule-based dummy backend; no changes proposed."}
+        return json.dumps(reply)
+
 
 class OpenAICompatBackend(Backend):
-    """Any OpenAI-compatible chat server, by URL (llama.cpp, vLLM, hosted APIs).
+    """Any OpenAI-compatible chat server, by URL (Ollama, llama.cpp, vLLM, hosted APIs).
 
     Sends the schema as ``response_format = {"type": "json_schema", ...}``,
-    which llama-server turns into a decoding grammar and vLLM into guided
-    decoding.
+    which Ollama and llama-server turn into a decoding grammar and vLLM into
+    guided decoding. Thinking models (Nemotron through Ollama) reason before
+    answering; that text comes back separately (``reasoning`` /
+    ``reasoning_content``) and counts against ``max_tokens``, hence 4096.
     """
 
     name = "openai"
 
-    def __init__(self, base_url: str = "http://127.0.0.1:8081/v1", model: str = "local",
+    def __init__(self, base_url: str = DEFAULT_URL, model: str = DEFAULT_MODEL,
                  api_key: Optional[str] = None, temperature: float = 0.0,
-                 max_tokens: int = 1024, timeout_s: float = 300.0, seed: Optional[int] = None):
+                 max_tokens: int = 4096, timeout_s: float = 600.0, seed: Optional[int] = None):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key
@@ -399,11 +580,14 @@ class OpenAICompatBackend(Backend):
                                f"{exc.read().decode(errors='replace')[:500]}") from exc
         choice = out["choices"][0]
         meta = {"finish_reason": choice.get("finish_reason"), "usage": out.get("usage", {})}
+        reasoning = choice["message"].get("reasoning") or choice["message"].get("reasoning_content")
+        if reasoning:
+            meta["reasoning"] = reasoning
         if "timings" in out:   # llama-server extra: prompt / generation speed
             t = out["timings"]
             meta["timings"] = {k: t[k] for k in ("prompt_ms", "predicted_ms",
                                                  "predicted_per_second") if k in t}
-        return choice["message"]["content"], meta
+        return choice["message"].get("content") or "", meta
 
 
 def make_backend(name: str, **kwargs) -> Backend:
@@ -444,6 +628,9 @@ def recommend(analysis: Dict[str, Any], backend: Backend, max_retries: int = 2,
             data = json.loads(text)
             rec = parse_recommendation(data, n_wp, max_changes=max_changes,
                                        expected_track=analysis["track"])
+            if rec.schema_version != schema_version_of(analysis):
+                raise SchemaError([f"schema_version: must be {schema_version_of(analysis)} for this model "
+                                   f"(preset {analysis.get('preset', 'legacy')}), got {rec.schema_version}"])
         except json.JSONDecodeError as exc:
             errors = [f"<reply>: not valid JSON ({exc})"]
         except SchemaError as exc:
@@ -524,10 +711,14 @@ def run_trials(analysis: Dict[str, Any], backend_name: str, backend_kwargs: Dict
             print(f"    wp {wp}: expected {s['expected']}, got {s['got'] or 'nothing'} -> "
                   + ("CORRECT" if s["correct"] else "WRONG"))
         if r["recommendation"]:
-            print("    changes:", json.dumps(r["recommendation"]["changes"]),
-                  "curriculum:", json.dumps(r["recommendation"]["curriculum"]),
-                  "speed_plan:", json.dumps(r["recommendation"]["speed_plan"]))
-            print("    rationale:", r["recommendation"]["rationale"])
+            rec = r["recommendation"]
+            if rec.get("schema_version", 1) >= 2:
+                print("    changes:", json.dumps(rec["changes"]), "grounds:", json.dumps(rec["grounds"]))
+            else:
+                print("    changes:", json.dumps(rec["changes"]),
+                      "curriculum:", json.dumps(rec["curriculum"]),
+                      "speed_plan:", json.dumps(rec["speed_plan"]))
+            print("    rationale:", rec["rationale"])
         else:
             print("    last errors:", "; ".join(r["attempts"][-1]["errors"][:3]))
     return {"backend": backend_name,
@@ -552,9 +743,9 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--run", required=True, help="folder with analysis.json (from analyze.py)")
     p.add_argument("--backend", choices=["dummy", "openai"], default="openai")
-    p.add_argument("--url", default="http://127.0.0.1:8081/v1",
-                   help="base URL of an OpenAI-compatible server")
-    p.add_argument("--model", default="local", help="model name sent to the server")
+    p.add_argument("--url", default=DEFAULT_URL,
+                   help="base URL of an OpenAI-compatible server (default: Ollama)")
+    p.add_argument("--model", default=DEFAULT_MODEL, help="model name sent to the server")
     p.add_argument("--api-key", default=None)
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--max-retries", type=int, default=2)

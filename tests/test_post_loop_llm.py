@@ -75,8 +75,10 @@ class TestPromptAndSchema(unittest.TestCase):
         self.assertIn("- missed waypoint 146 (laps [0, 1])", user)
         self.assertIn("EVERY failure", build_messages(ANALYSIS)[0]["content"])
 
-    def test_default_url_is_8081(self):
-        self.assertEqual(OpenAICompatBackend().base_url, "http://127.0.0.1:8081/v1")
+    def test_default_server_is_ollama(self):
+        backend = OpenAICompatBackend()
+        self.assertEqual(backend.base_url, "http://127.0.0.1:11434/v1")
+        self.assertEqual(backend.model, "nemotron-e4b:latest")
 
 
 class TestDummyBackend(unittest.TestCase):

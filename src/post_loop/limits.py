@@ -11,7 +11,7 @@ The rest of this file is post-loop's own rules for a "local" fix (Ananth,
 2026-11-28: a car-wide penalty cost about 5 s per lap, so fix the stretch
 that failed instead).
 """
-from src.racing_line_learner.schema import SPAWN_MIX_MAX, SPEED_PLAN_MAX, WHITELIST
+from src.racing_line_learner.schema import SPAWN_MIX_MAX, SPEED_PLAN_MAX, WHITELIST, WHITELIST_V2
 
 # ---- Ananth's ranges (read from schema.py; edit them there) ---------------
 
@@ -40,6 +40,27 @@ FLOOR_NEAR_MPS = 0.25
 #: command over the last second was below the floor (it wanted to go slower
 #: than the wrapper allows).
 FLOOR_LOOKBACK_S = 1.0
+
+
+# ---- Schema version 2 (preset v2 models; Ananth, 2026-11-29) ---------------
+# Ranges are WHITELIST_V2 in schema.py. Version 2 has no speed_floor, speed_plan
+# or curriculum: a crash at a corner is answered with spawn_corner_mix (extra
+# training starts just before the tightest corners), or with overspeed_coef /
+# grip_margin.
+
+#: The changes post-loop may propose for a crash, and which way each must move
+#: to make the car more careful (+1 raise, -1 lower). Moving the other way, or
+#: not at all, is rejected.
+CRASH_LEVERS_V2 = {"spawn_corner_mix": +1, "overspeed_coef": +1, "grip_margin": -1}
+#: grip_margin only scales the overspeed penalty: no effect while overspeed_coef is 0.
+ACTS_THROUGH_V2 = {"grip_margin": "overspeed_coef"}
+#: Ananth: overspeed_coef adds reliability but costs about this many seconds per lap.
+OVERSPEED_LAP_COST = "4-5 s"
+
+
+def v2_range(key: str):
+    spec = WHITELIST_V2[key]
+    return spec.low, spec.high
 
 
 def can_lower_speed_floor() -> bool:

@@ -10,7 +10,13 @@ For every crash it works out:
   * a speed-floor check: was the car at the speed floor while the policy
     asked for less (then only a lower speed_floor can slow it down)
 Crashes are then grouped into track segments, and "stuck" laps are listed
-separately because they need a different fix.
+separately because they need a different fix. Every failure gets an id
+(e.g. ``crash_wp44``) that a schema v2 recommendation cites in ``grounds``,
+and every crash says which corner it was in and whether that corner is one
+of the ``spawn_corner_k`` tightest corners that ``spawn_corner_mix`` practises.
+
+Timing, the speed floor and the capture radius come from the run's laps.json
+(record.py writes them per preset); older runs fall back to the legacy values.
 
 analysis.json is the ground truth the LLM's diagnosis gets checked against
 (steps 3-4), so every number here comes straight from the recorded data.
@@ -27,12 +33,14 @@ import yaml
 from PIL import Image
 
 from src.post_loop.limits import FLOOR_LOOKBACK_S, FLOOR_NEAR_MPS, SPEED_FLOOR
+from src.post_loop.settings import model_name
 from src.post_loop.tracks import get_track, load_waypoints
+from src.racing_line_learner.env.tracks import Track as LineTrack
 
 A_MAX = 9.51           # m/s^2, simulator's max deceleration (f110_env default params)
 MAX_RANGE = 30.0       # m, how far the visibility ray looks (LiDAR max range)
 LOOKBACK_S = 1.0       # s of driving before a crash that the visibility check examines
-SIM_DT = 0.01          # s per simulator step
+SIM_DT = 0.01          # s per simulator step (legacy: one telemetry row; v2 rows are 4 steps)
 SEGMENT_GAP = 3        # crashes whose waypoints are this close are grouped together
 MIN_SEGMENT_M = 1e-6   # waypoint segments shorter than this count as duplicates
 CAPTURE_RADIUS = 1.5   # m, wrapper.checkpoint_radius: how close counts as clearing a waypoint
@@ -113,7 +121,7 @@ def braking_distance(v):
     return v * v / (2.0 * A_MAX)
 
 
-def visibility_check(tel, ray):
+def visibility_check(tel, ray, dt=SIM_DT):
     """Could the car have seen the wall early enough to stop?
 
     Looks at the last LOOKBACK_S seconds before the crash. At each step it
@@ -126,7 +134,7 @@ def visibility_check(tel, ray):
     last_stoppable_s says how long before the crash it could still have stopped.
     """
     n = len(tel["x"])
-    start = max(0, n - int(LOOKBACK_S / SIM_DT))
+    start = max(0, n - int(round(LOOKBACK_S / dt)))
     vis = np.array([ray.visible_distance(tel["x"][t], tel["y"][t], tel["theta"][t])
                     for t in range(start, n)])
     brake = braking_distance(tel["speed"][start:n])
@@ -134,12 +142,12 @@ def visibility_check(tel, ray):
     blind = len(ok) == 0
     return {
         "blind": blind,
-        "lookback_s": round((n - start) * SIM_DT, 2),
+        "lookback_s": round((n - start) * dt, 2),
         "visible_m": round(float(vis[0]), 2),
         "required_brake_m": round(float(brake[0]), 2),
         "speed_at_check": round(float(tel["speed"][start]), 2),
         "max_visible_m": round(float(vis.max()), 2),
-        "last_stoppable_s": None if blind else round((n - 1 - (start + ok[-1])) * SIM_DT, 2),
+        "last_stoppable_s": None if blind else round((n - 1 - (start + ok[-1])) * dt, 2),
         "visible_m_at_crash": round(float(vis[-1]), 2),
         # Sanity check of the ray-caster: the LiDAR's own forward ray.
         "lidar_front_m_at_crash": round(float(tel["scan_front"][-1]), 2),
@@ -154,11 +162,13 @@ def nearest_waypoint(wps, x, y):
     return int(np.argmin(np.linalg.norm(wps - np.array([x, y]), axis=1)))
 
 
-def crash_event(lap, tel, wps, kappa, ray):
+def crash_event(lap, tel, wps, kappa, ray, run, corners):
     target = int(tel["wp_after"][-1])   # info['current_waypoint_idx'] at the crash
     near = nearest_waypoint(wps, tel["x"][-1], tel["y"][-1])
     k = float(kappa[target])
+    dt = run["dt"]
     return {
+        "id": f"crash_wp{target}",
         "lap": lap["lap"],
         "mode": lap["mode"],
         "step": lap["steps"] - 1,
@@ -173,13 +183,14 @@ def crash_event(lap, tel, wps, kappa, ray):
         # How far the car rotated in the lookback window. A large value means
         # it was spinning/looping, so the straight-ahead visibility check is
         # less meaningful than it is for a car driving into a wall.
-        "heading_change_deg": heading_change_deg(tel),
-        "visibility": visibility_check(tel, ray),
-        **speed_floor_check(tel),
+        "heading_change_deg": heading_change_deg(tel, dt),
+        "visibility": visibility_check(tel, ray, dt),
+        **corner_of(target, corners),
+        **speed_floor_check(tel, run["speed_floor"], dt),
     }
 
 
-def speed_floor_check(tel):
+def speed_floor_check(tel, floor=SPEED_FLOOR, dt=SIM_DT):
     """Was the car held at the speed floor while the policy wanted to go slower?
 
     The wrapper clamps the commanded speed to at least SPEED_FLOOR, so if the
@@ -188,24 +199,24 @@ def speed_floor_check(tel):
     a speed_plan can't go below the floor either. Only a lower speed_floor
     would let it slow down.
     """
-    start = max(0, len(tel["speed"]) - int(FLOOR_LOOKBACK_S / SIM_DT))
+    start = max(0, len(tel["speed"]) - int(round(FLOOR_LOOKBACK_S / dt)))
     speed = float(tel["speed"][-1])
     cmd = float(np.mean(tel["speed_cmd_raw"][start:]))
-    at_floor = speed <= SPEED_FLOOR + FLOOR_NEAR_MPS
+    at_floor = speed <= floor + FLOOR_NEAR_MPS
     return {
-        "speed_floor": SPEED_FLOOR,
+        "speed_floor": floor,
         "speed_cmd_raw_mean_last_1s": round(cmd, 2),
-        "floor_limited": bool(at_floor and cmd < SPEED_FLOOR),
+        "floor_limited": bool(at_floor and cmd < floor),
     }
 
 
-def heading_change_deg(tel):
-    start = max(0, len(tel["theta"]) - int(LOOKBACK_S / SIM_DT))
+def heading_change_deg(tel, dt=SIM_DT):
+    start = max(0, len(tel["theta"]) - int(round(LOOKBACK_S / dt)))
     th = np.unwrap(tel["theta"][start:])
     return round(float(np.degrees(abs(th[-1] - th[0]))), 1)
 
 
-def stuck_event(lap, tel, wps):
+def stuck_event(lap, tel, wps, run):
     """Describe a lap the wrapper ended for no waypoint progress.
 
     Returns (kind, event) where kind is "missed_waypoint" if the car drove
@@ -213,25 +224,68 @@ def stuck_event(lap, tel, wps):
     or "stuck" if it really stopped making progress (e.g. circling).
     """
     target = int(tel["target_wp"][-1])
-    window = slice(max(0, len(tel["x"]) - STAGNATION_STEPS), None)
+    dt, radius = run["dt"], run["capture_radius_m"]
+    window = slice(max(0, len(tel["x"]) - int(round(run["stagnation_s"] / dt))), None)
     pos = np.c_[tel["x"][window], tel["y"][window]]
     dist = np.linalg.norm(pos - wps[target], axis=1)
     closest = int(np.argmin(dist))
-    missed = (dist[closest] <= PASS_NEAR_M and dist[closest] > CAPTURE_RADIUS
+    # Only with a capture radius (legacy) can a waypoint be driven past without counting.
+    missed = (radius is not None and dist[closest] <= PASS_NEAR_M and dist[closest] > radius
               and dist[closest:].max() - dist[closest] >= LEFT_BEHIND_M)
     path_m = float(np.linalg.norm(np.diff(pos, axis=0), axis=1).sum())
     event = {
+        "id": f"{'missed' if missed else 'stuck'}_wp{target}",
         "lap": lap["lap"],
         "mode": lap["mode"],
         "waypoint": target,
         "nearest_waypoint": nearest_waypoint(wps, tel["x"][-1], tel["y"][-1]),
         "position": [round(float(tel["x"][-1]), 3), round(float(tel["y"][-1]), 3)],
         "closest_approach_m": round(float(dist[closest]), 2),
-        "capture_radius_m": CAPTURE_RADIUS,
+        "capture_radius_m": radius,
         "distance_driven_after_m": round(path_m, 1),
-        "mean_speed_last_2s": round(float(tel["speed"][-200:].mean()), 2),
+        "mean_speed_last_2s": round(float(tel["speed"][-int(round(2.0 / dt)):].mean()), 2),
     }
     return ("missed_waypoint" if missed else "stuck"), event
+
+
+def practice_corners(line, k=5):
+    """The corners ``spawn_corner_mix`` practises, as Ananth's wrapper picks them.
+
+    corner_approach_waypoints(k) gives a start point 10 m before each of the
+    k tightest corners. A practice start covers the stretch from that point
+    to the end of the corner complex it leads into (corner_segments).
+    """
+    segs = line.corner_segments()
+    seg_of = {w: sg for sg in segs for w in sg["waypoints"]}
+    n = line.n_waypoints
+    out = []
+    for a in line.corner_approach_waypoints(k):
+        seg = next((seg_of[(a + o) % n] for o in range(0, 10)
+                    if seg_of[(a + o) % n]["kind"] == "corner"), None)
+        if seg is None:
+            continue
+        last = seg["waypoints"][-1]
+        span = [(a + o) % n for o in range(((last - a) % n) + 1)]
+        out.append({"corner": seg["name"], "start_waypoint": int(a), "waypoints": [int(a), int(last)],
+                    "_covers": set(span)})
+    return {"segments": segs, "seg_of": seg_of, "practice": out}
+
+
+def corner_of(wp, corners):
+    """Which corner (or straight) waypoint ``wp`` is in, and whether corner practice covers it."""
+    seg = corners["seg_of"].get(wp)
+    return {"corner": seg["name"] if seg else None,
+            "at_practice_corner": any(wp in p["_covers"] for p in corners["practice"])}
+
+
+def run_settings(meta):
+    """Per-run timing and limits from laps.json; older (legacy-only) runs lack them."""
+    return {
+        "dt": meta.get("dt", SIM_DT),
+        "speed_floor": meta.get("speed_floor", SPEED_FLOOR),
+        "capture_radius_m": meta["capture_radius_m"] if "capture_radius_m" in meta else CAPTURE_RADIUS,
+        "stagnation_s": meta.get("stagnation_s", STAGNATION_STEPS * SIM_DT),
+    }
 
 
 def laps_reaching(laps_tel, wp):
@@ -282,6 +336,10 @@ def analyze_run(run_dir):
     wps = load_waypoints(track, run_dir)   # the waypoints this run was driven with
     kappa = waypoint_curvature(wps)
     ray = MapRaycaster(track)
+    run = run_settings(meta)
+    settings = meta.get("settings", {})
+    k_corners = settings.get("env_config", {}).get("spawn_corner_k", 5)
+    corners = practice_corners(LineTrack(track.name, track.map_path, track.map_ext, wps), k_corners)
 
     laps_tel, crashes, stuck, missed = [], [], [], []
     counts = {}
@@ -290,31 +348,39 @@ def analyze_run(run_dir):
         laps_tel.append(tel)
         kind = lap["termination"]
         if kind == "crash":
-            crashes.append(crash_event(lap, tel, wps, kappa, ray))
+            crashes.append(crash_event(lap, tel, wps, kappa, ray, run, corners))
         elif kind == "stuck":
-            kind, event = stuck_event(lap, tel, wps)
+            kind, event = stuck_event(lap, tel, wps, run)
             (missed if kind == "missed_waypoint" else stuck).append(event)
         counts[kind] = counts.get(kind, 0) + 1
     finished = [lap for lap in meta["laps"] if lap["termination"] == "finished"]
 
     analysis = {
         "schema_version": 1,
-        "source_model": Path(meta["model"]).stem,
+        "source_model": model_name(meta["model"]),
         "track": meta["track"],
         "run_dir": run_dir.name,
         "settings": {"a_max": A_MAX, "lookback_s": LOOKBACK_S, "max_range_m": MAX_RANGE,
-                     "segment_gap": SEGMENT_GAP},
+                     "segment_gap": SEGMENT_GAP, **run},
+        # How the model was trained, and so which recommendation format applies (settings.py).
+        "preset": meta.get("preset", "legacy"),
+        "recommendation_schema": meta.get("schema_version", 1),
+        "current_settings": settings.get("current", {}),
+        "settings_source": settings.get("source"),
         "summary": {
             "laps": len(meta["laps"]),
             "terminations": counts,
             "completion_rate": round(len(finished) / len(meta["laps"]), 3),
-            "mean_lap_time_s": round(float(np.mean([l["sim_time_s"] for l in finished])), 2)
+            "mean_lap_time_s": round(float(np.mean([l.get("lap_time_s") or l["sim_time_s"]
+                                                     for l in finished])), 2)
             if finished else None,
             "mean_waypoints_cleared": round(float(np.mean([l["waypoints_cleared"] for l in meta["laps"]])), 1),
         },
         "track_info": {
             "num_waypoints": len(wps),
             "duplicate_waypoints": duplicate_waypoints(wps),
+            "practice_corners": [{k: v for k, v in p.items() if not k.startswith("_")}
+                                 for p in corners["practice"]],
         },
         "crash_segments": group_crashes(crashes, laps_tel, len(wps)),
         "crashes": crashes,

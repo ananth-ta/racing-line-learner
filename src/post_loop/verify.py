@@ -32,6 +32,20 @@ Checks, in order:
          and so is raising speed_floor when a crash was floor-limited;
        * other car-wide ``changes`` (anything but lowering speed_floor for a
          floor-limited crash) and more than one local change are WARNINGS.
+     Schema version 2 (preset v2 models; Ananth, 2026-11-29; WHITELIST_V2):
+       * the recommendation must use the model's schema version;
+       * ``changes`` may only hold the crash levers (limits.CRASH_LEVERS_V2):
+         spawn_corner_mix and overspeed_coef raised, grip_margin lowered,
+         compared with the value the model FINISHED training with
+         (analysis.json ``current_settings``); equal or the wrong way is
+         rejected;
+       * every ``grounds`` id must be a recorded crash;
+       * spawn_corner_mix must be grounded on at least one crash that corner
+         practice reaches (``at_practice_corner``);
+       * grip_margin needs overspeed_coef above 0 (now, or in the same
+         recommendation): otherwise it has no effect;
+       * misplaced_waypoint / speed_floor_limit can't happen in v2: rejected;
+       * overspeed_coef gets a WARNING: about 4-5 s per lap slower.
 
 A recommendation that passes gets ``verified: true`` on every diagnosis.
 
@@ -53,7 +67,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set
 
 from src.post_loop import limits
-from src.racing_line_learner.schema import WHITELIST, SchemaError, parse_recommendation
+from src.racing_line_learner.schema import WHITELIST, WHITELIST_V2, SchemaError, parse_recommendation
 
 #: Rounding tolerance: a cited number may differ from the data by this much.
 ABS_TOL = 0.01
@@ -181,6 +195,10 @@ def verify(rec: Any, analysis: Dict[str, Any]) -> VerifyResult:
     if isinstance(rec, dict) and rec.get("source_model") != analysis["source_model"]:
         errors.append(f"source_model: recommendation is for {rec.get('source_model')!r}, "
                       f"expected {analysis['source_model']!r}")
+    version = int(analysis.get("recommendation_schema", 1))
+    if isinstance(rec, dict) and rec.get("schema_version", 1) != version:
+        errors.append(f"schema_version: this model (preset {analysis.get('preset', 'legacy')}) needs "
+                      f"version {version}, got {rec.get('schema_version', 1)}")
     if errors:
         return VerifyResult(False, errors, warnings)
 
@@ -201,8 +219,9 @@ def verify(rec: Any, analysis: Dict[str, Any]) -> VerifyResult:
             if problem:
                 errors.append(f"{path}.evidence.{key}: {problem}")
 
-    # 5. Local fixes.
-    local_errors, local_warnings = check_local_fix(rec, analysis, covered)
+    # 5. Local fixes (v1) / crash levers (v2).
+    check = check_v2 if version >= 2 else check_local_fix
+    local_errors, local_warnings = check(rec, analysis, covered)
     errors.extend(local_errors)
     warnings.extend(local_warnings)
 
@@ -264,8 +283,9 @@ def check_local_fix(rec: Dict[str, Any], analysis: Dict[str, Any], covered: Set[
                           + ("; ".join(limits.window_text(w, n, limits.SPAWN_WINDOW)
                                        for w, _ in targets) or "none"))
 
+    current_settings = analysis.get("current_settings", {})
     for key, value in rec.get("changes", {}).items():
-        current = WHITELIST[key].default
+        current = current_settings.get(key, WHITELIST[key].default)
         if value == current:
             errors.append(f"changes.{key}: {value} is the current value, so it changes nothing")
         elif key == "speed_floor" and any_floor_limited:
@@ -279,6 +299,62 @@ def check_local_fix(rec: Dict[str, Any], analysis: Dict[str, Any], covered: Set[
     n_local = bool(rec.get("speed_plan")) + bool(rec.get("curriculum", {}).get("spawn_waypoints"))
     if n_local > 1:
         warnings.append("more than one local change proposed (one is preferred)")
+    return errors, warnings
+
+
+def check_v2(rec: Dict[str, Any], analysis: Dict[str, Any], covered: Set[int]):
+    """Check 5 for schema version 2. Returns (errors, warnings)."""
+    errors: List[str] = []
+    warnings: List[str] = []
+    current = {k: analysis.get("current_settings", {}).get(k, spec.default) for k, spec in WHITELIST_V2.items()}
+    crashes = {}
+    for c in analysis.get("crashes", []):
+        crashes.setdefault(c.get("id", f"crash_wp{c['waypoint']}"), []).append(c)
+    changes = rec.get("changes", {})
+    grounds = rec.get("grounds", {})
+
+    for i, diag in enumerate(rec.get("diagnoses", [])):
+        if diag["cause"] in ("misplaced_waypoint", "speed_floor_limit"):
+            errors.append(f"diagnoses[{i}]: cause {diag['cause']} can't happen with a preset v2 model "
+                          f"(waypoints are passed along the line; the speed floor is "
+                          f"{analysis.get('settings', {}).get('speed_floor', 2.0)} m/s)")
+
+    for key, value in changes.items():
+        if key not in limits.CRASH_LEVERS_V2:
+            errors.append(f"changes.{key}: not a crash fix for the post-loop agent "
+                          f"(allowed: {', '.join(limits.CRASH_LEVERS_V2)})")
+            continue
+        now, way = current[key], limits.CRASH_LEVERS_V2[key]
+        if value == now:
+            errors.append(f"changes.{key}: {value} is the value the model already trained with, "
+                          f"so it changes nothing")
+            continue
+        if (value - now) * way < 0:
+            errors.append(f"changes.{key}: {now} -> {value} makes the car less careful; it may only be "
+                          + ("raised" if way > 0 else "lowered"))
+        ids = grounds.get(key, [])
+        unknown = [g for g in ids if g not in crashes]
+        if unknown:
+            errors.append(f"grounds.{key}: {unknown} are not recorded crashes "
+                          f"(crashes: {', '.join(crashes) or 'none'})")
+        for g in ids:
+            if g in crashes and not any(c["waypoint"] in covered for c in crashes[g]):
+                warnings.append(f"grounds.{key}: {g} is cited but has no diagnosis")
+        if key == "spawn_corner_mix":
+            reached = [g for g in ids if g in crashes and any(c.get("at_practice_corner") for c in crashes[g])]
+            if not reached:
+                corners = "; ".join(f"{p['corner']} {p['waypoints'][0]}-{p['waypoints'][1]}"
+                                    for p in analysis["track_info"].get("practice_corners", []))
+                errors.append(f"changes.spawn_corner_mix: corner practice doesn't reach any crash it cites "
+                              f"({', '.join(ids) or 'none'}); it practises {corners or 'no corners'}")
+        if key in limits.ACTS_THROUGH_V2:
+            via = limits.ACTS_THROUGH_V2[key]
+            if max(current[via], changes.get(via, current[via])) <= 0:
+                errors.append(f"changes.{key}: has no effect while {via} is 0; raise {via} in the "
+                              f"same recommendation or leave {key} alone")
+        if key == "overspeed_coef":
+            warnings.append(f"changes.overspeed_coef: makes the car more reliable but costs about "
+                            f"{limits.OVERSPEED_LAP_COST} per lap (Ananth)")
     return errors, warnings
 
 
