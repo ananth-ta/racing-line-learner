@@ -56,7 +56,9 @@ from src.post_loop.verify import verify
 
 # Where colab_setup.sh keeps Ollama's models (copied from the Drive cache).
 OLLAMA_MODELS = "/content/ollama_models"
-OLLAMA_CONTEXT = "8192"     # same num_ctx as Ananth's in-loop code
+# Context window. Ananth's in-loop code uses 8192, but a post-loop prompt for a v2 model with
+# ~15 crash locations plus Nemotron's reasoning and a retry overflows it.
+OLLAMA_CONTEXT = "16384"
 # Where colab_setup.sh puts llama-server and the Qwen model.
 DEFAULT_LLAMA_SERVER = "/content/llm/llama.cpp/build/bin/llama-server"
 DEFAULT_GGUF = "/content/llm/models/qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf"

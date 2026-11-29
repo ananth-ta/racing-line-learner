@@ -429,7 +429,7 @@ Rules:
     checklist = ("Failures to diagnose (each needs its own diagnosis):\n- " + "\n- ".join(todo)
                  if todo else "No failures were recorded.")
     user = ("Analysis of the evaluation laps:\n"
-            + json.dumps(summary, indent=1)
+            + json.dumps(summary, separators=(",", ":"))  # compact: v2 runs have many crashes
             + "\n\n" + checklist
             + "\n\nReply with the recommendation JSON only.")
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
