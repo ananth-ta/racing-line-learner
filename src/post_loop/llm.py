@@ -68,8 +68,9 @@ CAUSES = {
     "misplaced_waypoint": "the car drives the corner, but keeps passing just outside one "
                           "waypoint's capture radius and drives on, so that waypoint is never "
                           "cleared. The waypoint is in the wrong place, not the driving",
-    "spin": "the car loses control: its heading turns a large amount (about 90 degrees or "
-            "more) in the last second before it crashes",
+    "spin": f"the car loses control: its heading turns {limits.SPIN_DEG:g} degrees or more in the last "
+            f"second before it crashes (heading_change_deg >= {limits.SPIN_DEG:g}). Use it for every such "
+            f"crash, and never for a crash below that",
     "speed_floor_limit": "a crash where floor_limited is true: the car was at speed_floor while "
                          "the policy asked for a lower speed, so it could not slow down. Use this "
                          "instead of spin or late_braking whenever floor_limited is true",
@@ -478,7 +479,7 @@ class DummyBackend(Backend):
             w = c["waypoint"]
             if c.get("floor_limited"):
                 cause = "speed_floor_limit"
-            elif c["heading_change_deg"] >= 90:
+            elif c["heading_change_deg"] >= limits.SPIN_DEG:
                 cause = "spin"
             elif c["blind"]:
                 cause = "blind_corner"
@@ -506,7 +507,7 @@ class DummyBackend(Backend):
     def _diagnose(c):
         if c.get("floor_limited"):
             return "speed_floor_limit"
-        if c["heading_change_deg"] >= 90:
+        if c["heading_change_deg"] >= limits.SPIN_DEG:
             return "spin"
         return "blind_corner" if c["blind"] else "late_braking"
 

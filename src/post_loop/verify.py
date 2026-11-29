@@ -20,6 +20,11 @@ Checks, in order:
      A field name that isn't in the data is rejected: it can't be checked.
   4. A recorded failure that no diagnosis covers is a WARNING, not a
      rejection (the recommendation can still be applied).
+  4b. A crash label must agree with the measured heading change
+     (heading_change_deg, last second before the crash; spin at
+     limits.SPIN_DEG = 90 deg or more): "spin" is rejected if none of the
+     crashes it covers turned that much, and late_braking / blind_corner /
+     other are rejected if every crash they cover did.
   5. Local fixes (Ananth, 2026-11-28; limits in ``limits.py``):
        * a ``speed_floor_limit`` diagnosis must cover a crash recorded as
          ``floor_limited`` (at the speed floor while the policy asked for less);
@@ -219,6 +224,9 @@ def verify(rec: Any, analysis: Dict[str, Any]) -> VerifyResult:
             if problem:
                 errors.append(f"{path}.evidence.{key}: {problem}")
 
+    # 4b. Crash labels must agree with the measured heading change.
+    errors.extend(check_spin_labels(rec, analysis))
+
     # 5. Local fixes (v1) / crash levers (v2).
     check = check_v2 if version >= 2 else check_local_fix
     local_errors, local_warnings = check(rec, analysis, covered)
@@ -239,6 +247,31 @@ def verify(rec: Any, analysis: Dict[str, Any]) -> VerifyResult:
     for diag in verified.get("diagnoses", []):
         diag["verified"] = True
     return VerifyResult(True, errors, warnings, verified)
+
+
+def check_spin_labels(rec: Dict[str, Any], analysis: Dict[str, Any]) -> List[str]:
+    """Check 4b: spin / non-spin crash labels vs heading_change_deg. Returns errors."""
+    n = analysis["track_info"]["num_waypoints"]
+    errors: List[str] = []
+    for i, diag in enumerate(rec.get("diagnoses", [])):
+        cause = diag["cause"]
+        if cause != "spin" and cause not in limits.NON_SPIN_CAUSES:
+            continue
+        wps = waypoint_range(diag["waypoints"][0], diag["waypoints"][1], n)
+        turns = [c["heading_change_deg"] for c in analysis.get("crashes", [])
+                 if c["waypoint"] in wps and c.get("heading_change_deg") is not None]
+        if not turns:
+            continue
+        shown = ", ".join(f"{t:g}" for t in sorted(turns))
+        if cause == "spin" and all(t < limits.SPIN_DEG for t in turns):
+            errors.append(f"diagnoses[{i}]: cause spin, but the heading turned only {shown} deg in the "
+                          f"last second at waypoints {diag['waypoints']} (a spin is {limits.SPIN_DEG:g} deg "
+                          f"or more)")
+        elif cause != "spin" and all(t >= limits.SPIN_DEG for t in turns):
+            errors.append(f"diagnoses[{i}]: cause {cause}, but the data shows a spin: the heading turned "
+                          f"{shown} deg in the last second at waypoints {diag['waypoints']} "
+                          f"(spin is {limits.SPIN_DEG:g} deg or more)")
+    return errors
 
 
 def check_local_fix(rec: Dict[str, Any], analysis: Dict[str, Any], covered: Set[int]):

@@ -204,6 +204,20 @@ class VerifyV2Test(unittest.TestCase):
         self.assertRejected(edited(lambda r: r["diagnoses"][1].update(cause="speed_floor_limit")),
                             "can't happen with a preset v2 model")
 
+    def test_late_braking_rejected_when_data_shows_spin(self):
+        self.assertRejected(edited(lambda r: r["diagnoses"][1].update(cause="late_braking")),
+                            "the data shows a spin")
+
+    def test_spin_rejected_when_heading_barely_turned(self):
+        self.assertRejected(edited(lambda r: r["diagnoses"][0].update(cause="spin")), "turned only 33.4 deg")
+
+    def test_mixed_range_is_not_judged(self):
+        # [17, 112] covers a 33.4 deg crash and a 136.2 deg one: neither label is contradicted.
+        def f(r):
+            r["diagnoses"] = [{"waypoints": [17, 112], "cause": "late_braking", "verified": False, "evidence": {}}]
+        r = verify(edited(f), ANALYSIS)
+        self.assertFalse(any("heading turned" in e or "shows a spin" in e for e in r.errors), r.errors)
+
     def test_schema_version_must_match_model(self):
         v1 = {"schema_version": 1, "source_model": "cota_v2_s0", "track": "cota",
               "diagnoses": GOOD["diagnoses"], "changes": {}, "curriculum": {}, "speed_plan": {},

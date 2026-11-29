@@ -63,6 +63,15 @@ def v2_range(key: str):
     return spec.low, spec.high
 
 
+# ---- Crash labels vs the data ----------------------------------------------
+#: A crash is a spin if the heading turned at least this much in the last second
+#: (analysis.json heading_change_deg). The prompt, the dummy backend and the verifier
+#: all use this one value.
+SPIN_DEG = 90.0
+#: Crash causes that say "not a spin": rejected when every crash they cover is a spin.
+NON_SPIN_CAUSES = ("late_braking", "blind_corner", "other")
+
+
 def can_lower_speed_floor() -> bool:
     """True if Ananth's range allows a speed_floor below the one in force."""
     return SPEED_FLOOR_MIN < SPEED_FLOOR
