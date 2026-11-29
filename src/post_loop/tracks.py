@@ -1,13 +1,17 @@
 """Step 0: track settings.
 
-Each track name maps to its map image and waypoint CSV. To add the held-out
-track later, run it through maps/linemapper.py and add one entry to TRACKS.
+Each track name maps to its map image and waypoint CSV. The list of tracks is
+Ananth's registry (``src/racing_line_learner/env/tracks.py``: COTA plus the
+held-out tracks), read from there rather than copied, so a track added there
+works here too.
 """
 import csv
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+
+from src.racing_line_learner.env.tracks import TRACKS as _REGISTRY
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -18,7 +22,7 @@ class Track:
     map_path: str        # without extension, as gym.make(map=...) expects
     map_ext: str
     waypoints_csv: str
-    start_pose: tuple    # (x, y, theta) used by every run
+    start_pose: object   # (x, y, theta) used by every run, or None = waypoint 0 along the line
 
     @property
     def map_image(self) -> Path:
@@ -29,16 +33,14 @@ class Track:
         return REPO_ROOT / f"{self.map_path}.yaml"
 
 
-TRACKS = {
-    # Circuit of the Americas. The files are mislabeled "vegas" in the repo.
-    "cota": Track(
-        name="cota",
-        map_path="maps/vegas",
-        map_ext=".png",
-        waypoints_csv="maps/vegas_optimal_line.csv",
-        start_pose=(0.0, 0.0, 0.0),
-    ),
-}
+def _from_registry(spec) -> Track:
+    # start_pose None = waypoint 0 facing along the line (Ananth's default); filled in by record.py.
+    return Track(name=spec.name, map_path=spec.map_path, map_ext=spec.map_ext,
+                 waypoints_csv=spec.waypoints_csv, start_pose=spec.start_pose)
+
+
+#: Every track in Ananth's registry. COTA's files were called maps/vegas.* until 2026-11.
+TRACKS = {name: _from_registry(spec) for name, spec in _REGISTRY.items()}
 
 
 def get_track(name: str) -> Track:
