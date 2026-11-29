@@ -205,6 +205,10 @@ def summarize_analysis(analysis: Dict[str, Any]) -> Dict[str, Any]:
         out["current_settings"] = {k: analysis.get("current_settings", {}).get(k, WHITELIST_V2[k].default)
                                    for k in limits.CRASH_LEVERS_V2}
         out["practice_corners"] = analysis["track_info"].get("practice_corners", [])
+        spread = analysis.get("crash_spread", {})
+        out["crash_spread"] = {k: spread[k] for k in ("segments_with_crashes", "track_segments",
+                                                       "crashes_per_segment", "top2_share", "spread")
+                               if k in spread}
     return out
 
 
@@ -218,9 +222,24 @@ def failure_ids(analysis: Dict[str, Any], kinds=("crashes", "missed_waypoints", 
     return ids
 
 
+def crashes_spread(analysis: Dict[str, Any]) -> bool:
+    """analysis.json crash_spread.spread: crashes all over the track, not at a few corners."""
+    return bool(analysis.get("crash_spread", {}).get("spread", False))
+
+
 def allowed_changes_v2(analysis: Dict[str, Any]) -> List[str]:
-    """Schema v2: the crash levers, and only when something crashed (Ananth, 2026-11-29)."""
-    return list(limits.CRASH_LEVERS_V2) if analysis.get("crashes") else []
+    """Schema v2 crash levers, local first (Ananth: overspeed_coef costs 4-5 s per lap).
+
+    spawn_corner_mix when a crash is at a corner it practises; overspeed_coef /
+    grip_margin only when the crashes are spread over the whole track.
+    """
+    crashes = analysis.get("crashes", [])
+    allowed = []
+    if any(c.get("at_practice_corner") for c in crashes):
+        allowed.append("spawn_corner_mix")
+    if crashes and crashes_spread(analysis):
+        allowed += list(limits.CAR_WIDE_LEVERS_V2)
+    return allowed
 
 
 def allowed_changes(analysis: Dict[str, Any]) -> List[str]:
@@ -261,10 +280,13 @@ def build_json_schema(analysis: Dict[str, Any],
     if version >= 2:
         allowed = allowed_changes_v2(analysis)
         crash_ids = failure_ids(analysis, ("crashes",))
+        practised = [i for i in crash_ids
+                     if any(c.get("at_practice_corner") for c in analysis["crashes"] if c.get("id") == i)]
         props["changes"]["properties"] = {k: v for k, v in props["changes"]["properties"].items()
                                           if k in allowed}
         props["grounds"]["properties"] = {
-            k: {"type": "array", "minItems": 1, "items": {"type": "string", "enum": crash_ids}}
+            k: {"type": "array", "minItems": 1,
+                "items": {"type": "string", "enum": practised if k == "spawn_corner_mix" else crash_ids}}
             for k in allowed}
         if not allowed:
             props["changes"]["maxProperties"] = 0
@@ -381,23 +403,46 @@ def build_messages_v2(analysis: Dict[str, Any],
                         f"{p['waypoints'][0]}-{p['waypoints'][1]})" for p in summary["practice_corners"])
     causes = "\n".join(f"  - {k}: {v}." for k, v in causes_for(2).items())
     lo = {k: limits.v2_range(k) for k in limits.CRASH_LEVERS_V2}
-    if allowed_changes_v2(analysis):
-        settings = f"""Changes (only for crashes; one or two of these, nothing else):
-  - spawn_corner_mix (current {cur['spawn_corner_mix']}, allowed up to {lo['spawn_corner_mix'][1]}): share of
-    training episodes that start just before one of the tightest corners (corner practice). The practice
-    corners: {corners}. It only helps a crash whose at_practice_corner is true. Raise it above the current value.
-  - overspeed_coef (current {cur['overspeed_coef']}, allowed up to {lo['overspeed_coef'][1]}): penalty for driving
-    faster than grip_margin x the corner's grip limit. It makes the car more reliable everywhere, but costs
-    about {limits.OVERSPEED_LAP_COST} per lap, so prefer corner practice when it reaches the crash; use
-    overspeed_coef for crashes that corner practice does not reach. Raise it above the current value.
-  - grip_margin (current {cur['grip_margin']}, allowed {lo['grip_margin'][0]} to {lo['grip_margin'][1]}): lower is
-    more careful. It only acts through overspeed_coef: no effect at all while overspeed_coef is 0, unless you
-    also raise overspeed_coef in the same recommendation. Lower it below the current value.
-  - Never move a setting the other way, and never give its current value (that changes nothing).
-  - grounds: for every key in changes, list the ids of the crashes it fixes, from the checklist
-    (e.g. ["crash_wp44"]). No grounds for keys you don't change."""
+    allowed = allowed_changes_v2(analysis)
+    spread = summary.get("crash_spread", {})
+    where = ", ".join(f"{k} {v}" for k, v in spread.get("crashes_per_segment", {}).items())
+    if spread.get("spread"):
+        spread_text = (f"The crashes are SPREAD over the whole track ({spread.get('segments_with_crashes')} of "
+                       f"{spread.get('track_segments')} track segments; per segment: {where}).")
     else:
+        spread_text = (f"The crashes are CLUSTERED at a few problem spots, not spread over the whole track "
+                       f"({spread.get('segments_with_crashes')} of {spread.get('track_segments')} track segments, "
+                       f"the two worst hold {spread.get('top2_share')} of them; per segment: {where}).")
+    if not summary["crashes"]:
         settings = """Changes: nothing crashed, so changes and grounds must both be empty {}."""
+    else:
+        steps = [f"""Fix crashes LOCALLY first, at the problem corners. A car-wide change slows every lap: overspeed_coef
+costs about {limits.OVERSPEED_LAP_COST} per lap (Ananth). {spread_text}"""]
+        if "spawn_corner_mix" in allowed:
+            steps.append(f"""Step 1, corner practice (do this first): spawn_corner_mix (current {cur['spawn_corner_mix']}, allowed up
+  to {lo['spawn_corner_mix'][1]}) is the share of training episodes that start just before one of the tightest
+  corners. The practice corners: {corners}. Propose it, raised above the current value, for the crashes whose
+  at_practice_corner is true, and cite exactly those crashes in its grounds.""")
+        else:
+            steps.append(f"""Step 1, corner practice: no crash is at a practice corner ({corners}), so spawn_corner_mix can't
+  help here; do not propose it.""")
+        if spread.get("spread"):
+            steps.append(f"""Step 2, only because the crashes are spread over the whole track: you may ALSO propose ONE car-wide
+  change for the crashes corner practice does not reach:
+  - overspeed_coef (current {cur['overspeed_coef']}, allowed up to {lo['overspeed_coef'][1]}): penalty for driving faster
+    than grip_margin x the corner's grip limit; more reliable everywhere, about {limits.OVERSPEED_LAP_COST} per lap slower.
+    Raise it above the current value.
+  - grip_margin (current {cur['grip_margin']}, allowed {lo['grip_margin'][0]} to {lo['grip_margin'][1]}): lower is more careful,
+    but it only acts through overspeed_coef: no effect while overspeed_coef is 0 unless you also raise
+    overspeed_coef. Lower it below the current value.""")
+        else:
+            steps.append("""Step 2: the crashes are clustered, so do NOT propose overspeed_coef or grip_margin (they would slow
+  every lap to fix a few corners). If corner practice doesn't reach the problem corners, propose no change for
+  them and say in the rationale which corners need a local fix that schema v2 doesn't offer.""")
+        steps.append("""Never move a setting the other way, and never give its current value (that changes nothing).
+grounds: for every key in changes, list the ids of the crashes it fixes, from the checklist
+(e.g. ["crash_wp44"]). Use the same key names in grounds as in changes; no grounds for keys you don't change.""")
+        settings = "\n".join(steps)
     system = f"""You are the post-training analyst for an F1TENTH racing car trained with PPO (preset v2).
 You read lap telemetry analysis and write ONE JSON recommendation for the next training run.
 
@@ -526,9 +571,13 @@ class DummyBackend(Backend):
         if practised and cur < limits.v2_range("spawn_corner_mix")[1]:
             changes["spawn_corner_mix"] = round(min(cur + 0.125, limits.v2_range("spawn_corner_mix")[1]), 4)
             grounds["spawn_corner_mix"] = practised
+        rest = sorted({c["id"] for c in data["crashes"] if not c.get("at_practice_corner")})
+        if rest and data.get("crash_spread", {}).get("spread"):
+            changes["overspeed_coef"] = round(data["current_settings"]["overspeed_coef"] + 0.5, 4)
+            grounds["overspeed_coef"] = rest
         reply = {"schema_version": 2, "source_model": data["source_model"], "track": data["track"],
                  "diagnoses": diagnoses, "changes": changes, "grounds": grounds,
-                 "rationale": "Rule-based dummy backend; more corner practice for crashes it reaches."
+                 "rationale": "Rule-based dummy backend; corner practice first, overspeed only if spread."
                  if changes else "Rule-based dummy backend; no changes proposed."}
         return json.dumps(reply)
 

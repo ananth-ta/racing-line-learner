@@ -56,6 +56,14 @@ CRASH_LEVERS_V2 = {"spawn_corner_mix": +1, "overspeed_coef": +1, "grip_margin": 
 ACTS_THROUGH_V2 = {"grip_margin": "overspeed_coef"}
 #: Ananth: overspeed_coef adds reliability but costs about this many seconds per lap.
 OVERSPEED_LAP_COST = "4-5 s"
+#: Car-wide levers: allowed only when crashes are spread over the whole track.
+CAR_WIDE_LEVERS_V2 = ("overspeed_coef", "grip_margin")
+#: Crashes count as "spread over the whole track" when they hit at least this fraction of
+#: the track's corner/straight segments (Track.corner_segments; COTA has 18)...
+SPREAD_MIN_SEGMENT_FRACTION = 1 / 3
+#: ...and the two segments with the most crashes hold less than this share of them.
+#: Otherwise they are clustered at a few problem corners, which need a local fix.
+CLUSTER_TOP2_SHARE = 0.5
 
 
 def v2_range(key: str):

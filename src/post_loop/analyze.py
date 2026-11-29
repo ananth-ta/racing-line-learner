@@ -26,13 +26,15 @@ Usage (from the repo root):
 """
 import argparse
 import json
+import math
 from pathlib import Path
 
 import numpy as np
 import yaml
 from PIL import Image
 
-from src.post_loop.limits import FLOOR_LOOKBACK_S, FLOOR_NEAR_MPS, SPEED_FLOOR
+from src.post_loop.limits import (CLUSTER_TOP2_SHARE, FLOOR_LOOKBACK_S, FLOOR_NEAR_MPS, SPEED_FLOOR,
+                                  SPREAD_MIN_SEGMENT_FRACTION)
 from src.post_loop.settings import model_name
 from src.post_loop.tracks import get_track, load_waypoints
 from src.racing_line_learner.env.tracks import Track as LineTrack
@@ -278,6 +280,28 @@ def corner_of(wp, corners):
             "at_practice_corner": any(wp in p["_covers"] for p in corners["practice"])}
 
 
+def crash_spread(crashes, n_segments):
+    """Are the crashes spread over the whole track, or clustered at a few corners?
+
+    Spread = crashes in at least SPREAD_MIN_SEGMENT_FRACTION of the segments,
+    and the two worst segments hold less than CLUSTER_TOP2_SHARE of them.
+    """
+    per = {}
+    for c in crashes:
+        per[c["corner"]] = per.get(c["corner"], 0) + 1
+    top2 = sum(sorted(per.values(), reverse=True)[:2])
+    share = round(top2 / len(crashes), 3) if crashes else 0.0
+    min_segments = math.ceil(SPREAD_MIN_SEGMENT_FRACTION * n_segments)
+    return {
+        "track_segments": n_segments,
+        "segments_with_crashes": len(per),
+        "min_segments_for_spread": min_segments,
+        "crashes_per_segment": dict(sorted(per.items(), key=lambda kv: -kv[1])),
+        "top2_share": share,
+        "spread": bool(crashes) and len(per) >= min_segments and share < CLUSTER_TOP2_SHARE,
+    }
+
+
 def run_settings(meta):
     """Per-run timing and limits from laps.json; older (legacy-only) runs lack them."""
     return {
@@ -383,6 +407,7 @@ def analyze_run(run_dir):
                                  for p in corners["practice"]],
         },
         "crash_segments": group_crashes(crashes, laps_tel, len(wps)),
+        "crash_spread": crash_spread(crashes, len(corners["segments"])),
         "crashes": crashes,
         "stuck": stuck,
         "missed_waypoints": missed,

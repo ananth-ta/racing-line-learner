@@ -45,8 +45,12 @@ Checks, in order:
          (analysis.json ``current_settings``); equal or the wrong way is
          rejected;
        * every ``grounds`` id must be a recorded crash;
-       * spawn_corner_mix must be grounded on at least one crash that corner
-         practice reaches (``at_practice_corner``);
+       * spawn_corner_mix may only cite crashes that corner practice reaches
+         (``at_practice_corner``);
+       * local first (Ananth: overspeed_coef costs 4-5 s per lap):
+         overspeed_coef / grip_margin only when the crashes are spread over
+         the whole track (analysis.json ``crash_spread.spread``), and never
+         without spawn_corner_mix when some crash is at a practice corner;
        * grip_margin needs overspeed_coef above 0 (now, or in the same
          recommendation): otherwise it has no effect;
        * misplaced_waypoint / speed_floor_limit can't happen in v2: rejected;
@@ -375,6 +379,10 @@ def check_v2(rec: Dict[str, Any], analysis: Dict[str, Any], covered: Set[int]):
                 warnings.append(f"grounds.{key}: {g} is cited but has no diagnosis")
         if key == "spawn_corner_mix":
             reached = [g for g in ids if g in crashes and any(c.get("at_practice_corner") for c in crashes[g])]
+            not_reached = [g for g in ids if g in crashes and g not in reached]
+            if reached and not_reached:
+                errors.append(f"grounds.spawn_corner_mix: corner practice doesn't reach {not_reached}; "
+                              f"cite only the crashes at practice corners ({', '.join(reached)})")
             if not reached:
                 corners = "; ".join(f"{p['corner']} {p['waypoints'][0]}-{p['waypoints'][1]}"
                                     for p in analysis["track_info"].get("practice_corners", []))
@@ -385,6 +393,18 @@ def check_v2(rec: Dict[str, Any], analysis: Dict[str, Any], covered: Set[int]):
             if max(current[via], changes.get(via, current[via])) <= 0:
                 errors.append(f"changes.{key}: has no effect while {via} is 0; raise {via} in the "
                               f"same recommendation or leave {key} alone")
+        if key in limits.CAR_WIDE_LEVERS_V2:
+            spread = analysis.get("crash_spread", {})
+            if not spread.get("spread"):
+                errors.append(f"changes.{key}: a car-wide change, but the crashes are clustered "
+                              f"({spread.get('segments_with_crashes')} of {spread.get('track_segments')} "
+                              f"segments, the two worst hold {spread.get('top2_share')} of them): fix the "
+                              f"problem corners locally (overspeed_coef costs about "
+                              f"{limits.OVERSPEED_LAP_COST} per lap)")
+            practised = sorted(g for g, cs in crashes.items() if any(c.get("at_practice_corner") for c in cs))
+            if practised and "spawn_corner_mix" not in changes:
+                errors.append(f"changes.{key}: crashes {practised} are at practice corners; propose "
+                              f"spawn_corner_mix for them first")
         if key == "overspeed_coef":
             warnings.append(f"changes.overspeed_coef: makes the car more reliable but costs about "
                             f"{limits.OVERSPEED_LAP_COST} per lap (Ananth)")

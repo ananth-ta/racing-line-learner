@@ -45,7 +45,17 @@ ANALYSIS = {
          "visibility": {"blind": False, "visible_m": 2.83, "required_brake_m": 3.32}}],
     "stuck": [],
     "missed_waypoints": [],
+    "crash_spread": {"track_segments": 18, "segments_with_crashes": 2, "min_segments_for_spread": 6,
+                     "crashes_per_segment": {"C1": 1, "C6": 1}, "top2_share": 1.0, "spread": False},
 }
+
+
+def spread_analysis(practice=False):
+    """ANALYSIS with crashes spread over the track; wp 17 at a practice corner only if ``practice``."""
+    a = copy.deepcopy(ANALYSIS)
+    a["crash_spread"].update(segments_with_crashes=8, top2_share=0.3, spread=True)
+    a["crashes"][0]["at_practice_corner"] = practice
+    return a
 
 GOOD = {
     "schema_version": 2, "source_model": "cota_v2_s0", "track": "cota",
@@ -115,6 +125,19 @@ class SettingsTest(unittest.TestCase):
             self.assertEqual(s.current["speed_floor"], 6.5)
 
 
+class CrashSpreadTest(unittest.TestCase):
+    def test_spread_vs_clustered(self):
+        from src.post_loop.analyze import crash_spread
+        spread = crash_spread([{"corner": c} for c in ["S1"] * 3 + ["S2"] * 3 + ["C3", "C3", "C4", "C4",
+                                                       "C1", "C6", "S4", "S5"]], 18)
+        self.assertTrue(spread["spread"])               # 8 of 18 segments, top two 6/14
+        clustered = crash_spread([{"corner": c} for c in ["C3"] * 6 + ["C6"] * 5 + ["C1", "C1", "S1", "S1",
+                                                          "S3", "S5"]], 18)
+        self.assertFalse(clustered["spread"])           # top two hold 11/17
+        self.assertEqual(clustered["top2_share"], 0.647)
+        self.assertFalse(crash_spread([], 18)["spread"])
+
+
 class PromptAndSchemaTest(unittest.TestCase):
     def test_json_schema_is_version_2_with_crash_levers_only(self):
         schema = build_json_schema(ANALYSIS)
@@ -122,12 +145,26 @@ class PromptAndSchemaTest(unittest.TestCase):
         self.assertEqual(props["schema_version"]["enum"], [2])
         self.assertNotIn("curriculum", props)
         self.assertNotIn("speed_plan", props)
-        self.assertEqual(set(props["changes"]["properties"]), {"spawn_corner_mix", "overspeed_coef", "grip_margin"})
-        self.assertEqual(props["grounds"]["properties"]["spawn_corner_mix"]["items"]["enum"],
-                         ["crash_wp17", "crash_wp112"])
+        # Clustered crashes: corner practice only, cited for the crash it reaches.
+        self.assertEqual(set(props["changes"]["properties"]), {"spawn_corner_mix"})
+        self.assertEqual(props["grounds"]["properties"]["spawn_corner_mix"]["items"]["enum"], ["crash_wp17"])
         causes = props["diagnoses"]["items"]["properties"]["cause"]["enum"]
         self.assertNotIn("misplaced_waypoint", causes)
         self.assertNotIn("speed_floor_limit", causes)
+
+    def test_spread_crashes_allow_car_wide_levers(self):
+        props = build_json_schema(spread_analysis(practice=True))["properties"]
+        self.assertEqual(set(props["changes"]["properties"]), {"spawn_corner_mix", "overspeed_coef", "grip_margin"})
+        self.assertEqual(props["grounds"]["properties"]["overspeed_coef"]["items"]["enum"],
+                         ["crash_wp17", "crash_wp112"])
+
+    def test_prompt_says_local_first(self):
+        system = build_messages(ANALYSIS)[0]["content"]
+        self.assertIn("CLUSTERED", system)
+        self.assertIn("do NOT propose overspeed_coef or grip_margin", system)
+        system = build_messages(spread_analysis(practice=True))[0]["content"]
+        self.assertIn("SPREAD over the whole track", system)
+        self.assertIn("Step 1, corner practice (do this first)", system)
 
     def test_no_crashes_means_no_changes(self):
         a = copy.deepcopy(ANALYSIS)
@@ -190,9 +227,34 @@ class VerifyV2Test(unittest.TestCase):
         def f(r):
             r["changes"] = {"overspeed_coef": 0.5, "grip_margin": 0.9}
             r["grounds"] = {"overspeed_coef": ["crash_wp112"], "grip_margin": ["crash_wp112"]}
-        r = verify(edited(f), ANALYSIS)
+        r = verify(edited(f), spread_analysis(practice=False))
         self.assertTrue(r.ok, r.errors)
         self.assertTrue(any("4-5 s per lap" in w for w in r.warnings), r.warnings)
+
+    def test_car_wide_rejected_when_crashes_clustered(self):
+        def f(r):
+            r["changes"] = {"spawn_corner_mix": 0.25, "overspeed_coef": 0.5}
+            r["grounds"] = {"spawn_corner_mix": ["crash_wp17"], "overspeed_coef": ["crash_wp112"]}
+        self.assertRejected(edited(f), "the crashes are clustered")
+
+    def test_car_wide_needs_corner_practice_first(self):
+        def f(r):
+            r["changes"] = {"overspeed_coef": 0.5}
+            r["grounds"] = {"overspeed_coef": ["crash_wp17", "crash_wp112"]}
+        r = verify(edited(f), spread_analysis(practice=True))
+        self.assertFalse(r.ok)
+        self.assertTrue(any("propose spawn_corner_mix for them first" in e for e in r.errors), r.errors)
+
+    def test_corner_practice_plus_overspeed_passes_when_spread(self):
+        def f(r):
+            r["changes"] = {"spawn_corner_mix": 0.25, "overspeed_coef": 0.5}
+            r["grounds"] = {"spawn_corner_mix": ["crash_wp17"], "overspeed_coef": ["crash_wp112"]}
+        r = verify(edited(f), spread_analysis(practice=True))
+        self.assertTrue(r.ok, r.errors)
+
+    def test_corner_practice_cites_only_reached_crashes(self):
+        self.assertRejected(edited(lambda r: r["grounds"].update(spawn_corner_mix=["crash_wp17", "crash_wp112"])),
+                            "cite only the crashes at practice corners")
 
     def test_other_levers_rejected(self):
         def f(r):
