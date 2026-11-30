@@ -41,6 +41,7 @@ Usage (from the repo root; colab_setup.sh starts Ollama on port 11434):
 import argparse
 import copy
 import json
+import re
 import time
 import urllib.error
 import urllib.request
@@ -282,8 +283,11 @@ def build_json_schema(analysis: Dict[str, Any],
         crash_ids = failure_ids(analysis, ("crashes",))
         practised = [i for i in crash_ids
                      if any(c.get("at_practice_corner") for c in analysis["crashes"] if c.get("id") == i)]
-        props["changes"]["properties"] = {k: v for k, v in props["changes"]["properties"].items()
-                                          if k in allowed}
+        # Keep allowed's order (corner practice first). Ollama's grammar only lets optional
+        # keys come in schema order, so with overspeed_coef listed first a reply that starts
+        # with spawn_corner_mix could never add overspeed_coef (rules model, 2026-11-30).
+        whitelist = props["changes"]["properties"]
+        props["changes"]["properties"] = {k: whitelist[k] for k in allowed}
         props["grounds"]["properties"] = {
             k: {"type": "array", "minItems": 1,
                 "items": {"type": "string", "enum": practised if k == "spawn_corner_mix" else crash_ids}}
@@ -652,6 +656,32 @@ def make_backend(name: str, **kwargs) -> Backend:
 # Ask, validate, retry
 # --------------------------------------------------------------------------
 
+_GROUNDS_NOT_CHANGED = re.compile(r"^grounds\.(\w+): not one of the proposed changes")
+_CHANGE_WITHOUT_GROUNDS = re.compile(r"^grounds\.(\w+): every change must cite")
+
+
+def retry_hints(errors: List[str]) -> List[str]:
+    """Say exactly how to fix a grounds / changes mismatch (Nemotron's usual mistake).
+
+    At temperature 0 Nemotron repeated the same mismatched answer on every
+    retry when it only saw the loader's error, so the retry names both ways out.
+    """
+    hints = []
+    for e in errors:
+        m = _GROUNDS_NOT_CHANGED.match(e)
+        if m:
+            k = m.group(1)
+            hints.append(f"grounds has a '{k}' entry but changes has no '{k}'. The keys of grounds "
+                         f"must be exactly the keys of changes. Either add '{k}' with its new value "
+                         f"to changes, or delete '{k}' from grounds.")
+        m = _CHANGE_WITHOUT_GROUNDS.match(e)
+        if m:
+            k = m.group(1)
+            hints.append(f"changes has '{k}' but grounds has no '{k}'. Either add \"{k}\": [the crash "
+                         f"ids it fixes] to grounds, or delete '{k}' from changes.")
+    return hints
+
+
 def recommend(analysis: Dict[str, Any], backend: Backend, max_retries: int = 2,
               max_changes: int = DEFAULT_MAX_CHANGES,
               check: Optional[Callable[[Dict[str, Any]], List[str]]] = None) -> Dict[str, Any]:
@@ -692,10 +722,13 @@ def recommend(analysis: Dict[str, Any], backend: Backend, max_retries: int = 2,
                 return {"recommendation": rec.to_dict(), "attempts": attempts,
                         "total_s": round(time.perf_counter() - t_start, 2)}
         attempt["errors"] = errors
+        hints = retry_hints(errors)
         messages = messages + [
             {"role": "assistant", "content": text},
             {"role": "user", "content": "That recommendation was rejected:\n- "
-             + "\n- ".join(errors) + "\nReply with a corrected recommendation JSON only."}]
+             + "\n- ".join(errors)
+             + ("\nHow to fix it:\n- " + "\n- ".join(hints) if hints else "")
+             + "\nReply with a corrected recommendation JSON only."}]
     return {"recommendation": None, "attempts": attempts,
             "total_s": round(time.perf_counter() - t_start, 2)}
 

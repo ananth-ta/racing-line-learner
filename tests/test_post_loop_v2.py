@@ -154,7 +154,10 @@ class PromptAndSchemaTest(unittest.TestCase):
 
     def test_spread_crashes_allow_car_wide_levers(self):
         props = build_json_schema(spread_analysis(practice=True))["properties"]
-        self.assertEqual(set(props["changes"]["properties"]), {"spawn_corner_mix", "overspeed_coef", "grip_margin"})
+        # Order matters: Ollama only allows optional keys in schema order, and the prompt asks
+        # for corner practice first, so changes and grounds must both list spawn_corner_mix first.
+        self.assertEqual(list(props["changes"]["properties"]), ["spawn_corner_mix", "overspeed_coef", "grip_margin"])
+        self.assertEqual(list(props["grounds"]["properties"]), list(props["changes"]["properties"]))
         self.assertEqual(props["grounds"]["properties"]["overspeed_coef"]["items"]["enum"],
                          ["crash_wp17", "crash_wp112"])
 

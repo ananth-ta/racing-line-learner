@@ -157,6 +157,32 @@ class TestLocalFixPrompt(unittest.TestCase):
         self.assertIn("44 is not a few waypoints before", backend.last[-1]["content"])
 
 
+    def test_grounds_mismatch_gets_a_hint(self):
+        from src.post_loop.llm import retry_hints
+        hints = retry_hints(["grounds.overspeed_coef: not one of the proposed changes",
+                             "grounds.grip_margin: every change must cite the findings that justify it",
+                             "changes.x: out of range"])
+        self.assertEqual(len(hints), 2)
+        self.assertIn("add 'overspeed_coef' with its new value to changes, or delete 'overspeed_coef' "
+                      "from grounds", hints[0])
+        self.assertIn("delete 'grip_margin' from changes", hints[1])
+
+        calls = []
+
+        def check(rec):
+            calls.append(rec)
+            return ["grounds.overspeed_coef: not one of the proposed changes"] if len(calls) == 1 else []
+
+        class Echo(DummyBackend):
+            def complete(self, messages, json_schema):
+                self.last = messages
+                return super().complete(messages[:2], json_schema)
+
+        backend = Echo()
+        recommend(ANALYSIS, backend, check=check)
+        self.assertIn("How to fix it:", backend.last[-1]["content"])
+        self.assertIn("delete 'overspeed_coef' from grounds", backend.last[-1]["content"])
+
 class TestScore(unittest.TestCase):
     def rec(self, *diags):
         return {"diagnoses": [{"waypoints": w, "cause": c} for w, c in diags]}
