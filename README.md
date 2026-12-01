@@ -25,8 +25,11 @@ src/racing_line_learner/
   in_loop/detectors.py  deterministic findings + which levers address each finding
   in_loop/validator.py  guardrails for proposals: step cap, cooldowns, grounding
   in_loop/analyze.py    offline telemetry report for a saved model
-  in_loop/supervisor.py SB3 callback: probe, judge/rollback, propose (rules, replay, stub), validate, apply
-scripts/             Colab launchers (setup, run)
+  in_loop/supervisor.py SB3 callback: probe, judge/rollback, propose (rules, LLM, replay, stub), validate, apply
+  in_loop/llm.py        LLM proposer: prompt, lever table, JSON schema, Ollama / OpenAI-compatible backends
+  in_loop/control.py    control branch: train a checkpoint over a window with a given config (judge, overspeed test)
+scripts/             Colab launchers (setup, run, arm), final_arms.sh and overspeed_pairs.sh (final experiments)
+analysis/            scripts that turn the runs into the report's tables and figures (see below)
 tests/               unit tests (simulator tests skip if f110_gym is not installed)
 maps/                maps and racing lines (cota = Circuit of the Americas)
 ```
@@ -142,6 +145,63 @@ decision.
 Every change must cite in `grounds` the current findings that justify it. The validator rejects a change whose cited
 finding is not in the report or does not list that lever (`in_loop.detectors.LEVERS`), caps each move at 25% of its
 range per window, and enforces cooldowns after changes and rollbacks. Schema v1 (used by the post-loop agent) is unchanged.
+
+## Reproducing the final results
+
+The final in-loop comparison: three arms (no supervisor, rule-based tuner, LLM supervisor), 16 seeds each, trained
+on COTA and evaluated on COTA and five held-out tracks (Sepang wide, Sepang, Monza, Budapest, Silverstone). Code:
+commit `852f2a0`; `461fb92` adds the three held-out tracks. The LLM is NVIDIA Nemotron 3.5 Bolt E4B through Ollama:
+
+```bash
+ollama pull nemotron-3.5-bolt:e4b && ollama cp nemotron-3.5-bolt:e4b nemotron-e4b:latest
+```
+
+**1. Train and evaluate the arms.** Runs land in `runs/` (git-ignored); re-running resumes. About 40 min per run on
+one RTX 4070 laptop plus 12 CPU cores, 48 runs in all:
+
+```bash
+LLM_URL=http://localhost:11434 bash scripts/final_arms.sh               # seeds 0-15, all three arms
+SEEDS="0 1" ARMS="base rules" bash scripts/final_arms.sh                # a subset
+```
+
+| Arm | Run folders | Supervisor |
+|---|---|---|
+| No supervisor | `runs/cota_v2c_s<seed>` | none |
+| Rule-based | `runs/cota_rules_arm_cj_s<seed>` | fixed finding-to-lever rules, control-branch judge |
+| LLM | `runs/cota_llm_nemotron-e4b_latest_fin_s<seed>` | Nemotron, prompt v3, control-branch judge |
+
+Training is deterministic: the same code and seed give bit-identical checkpoints, so all three arms of a seed share
+their first 250k steps and the comparison is paired by seed. Evaluation is deterministic too, but floating point
+differs between CPUs: on another machine expect lap times within a few tenths and, now and then, one robustness start
+with a different outcome.
+
+**2. The controlled overspeed test.** Nine pairs, each from a 500k-step unsupervised checkpoint, trained to 1.25M with
+`overspeed_coef` 0 and 0.5. Six sources (`cota_v2b_s0`-`s5`) were trained on the older code at `d406b14`; see the
+script header.
+
+```bash
+bash scripts/overspeed_pairs.sh
+```
+
+**3. Analysis.** Every number in the report comes from these scripts (all load evaluations through
+`analysis/evalclean.py`, which drops robustness laps faster than track length / 20 m/s, a lap-counter artefact):
+
+```bash
+S="0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15"; X="eval_heldout2.json eval_silverstone.json"
+T="cota sepang_wide sepang monza budapest silverstone"
+(cd analysis && sha256sum -c ANALYSIS_PLAN.sha256)                         # plan and test unchanged
+python analysis/final_analysis.py runs                                     # pre-registered primary + secondary tests
+python analysis/compare_arms.py runs --seeds $S --tracks $T --extra $X \
+    --arm baseline=cota_v2c_s{} --arm rules=cota_rules_arm_cj_s{} --arm llm=cota_llm_nemotron-e4b_latest_fin_s{}
+python analysis/paired_arms.py runs --seeds $S --tracks $T --extra $X     # per-seed best laps and sign tests
+python analysis/heldout_pooled.py runs                                     # held-out tracks pooled
+python analysis/overspeed_pairs.py runs/ovs                                # overspeed test, COTA
+python analysis/overspeed_heldout.py runs/ovs                              # overspeed test, held-out tracks
+```
+
+`analysis/ANALYSIS_PLAN.md` is the analysis plan fixed (with a checksum) before the last seeds were trained.
+Figures: `analysis/viz_arms.py`, `viz_overspeed.py`, and for lap renders `record_laps.py` / `render_laps.py` and the
+six-track race `record_grid.py` / `render_grid.py` (these need `PYTHONPATH=src`).
 
 ## Tests
 
